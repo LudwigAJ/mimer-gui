@@ -14,6 +14,7 @@ pub mod hierarchy;
 pub mod holdings;
 pub mod jobs;
 pub mod portfolio;
+pub mod search;
 pub mod settings;
 pub mod spreads;
 
@@ -44,11 +45,12 @@ pub enum Page {
     Compare,
     Spreads,
     Diffs,
+    Search,
     Settings,
 }
 
 impl Page {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 19] = [
         Self::Portfolio,
         Self::Etfs,
         Self::Hierarchy,
@@ -66,6 +68,7 @@ impl Page {
         Self::Compare,
         Self::Spreads,
         Self::Diffs,
+        Self::Search,
         Self::Settings,
     ];
 
@@ -89,6 +92,7 @@ impl Page {
             Self::Compare => "Compare",
             Self::Spreads => "Spreads",
             Self::Diffs => "Changes",
+            Self::Search => "Search",
             Self::Settings => "Settings",
         }
     }

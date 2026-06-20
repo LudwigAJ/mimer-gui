@@ -1,5 +1,5 @@
 use crate::api::client::DataProvider;
-use crate::api::types::{ApiConnectionStatus, DataMode};
+use crate::api::types::{ApiConnectionStatus, AuthMode, DataMode};
 use crate::app_info;
 use crate::app_model::{DashboardSnapshot, LoadState, RefreshStatus, SelectedInstrument};
 use crate::charts::{ChartPanelState, PlotRequest};
@@ -7,6 +7,7 @@ use crate::command::{
     COMMAND_SUGGESTIONS, CommandAction, CommandHistory, CommandOutcome, match_command,
 };
 use crate::compute::portfolio::{apply_position_overrides, build_investable_tree};
+use crate::debounce::DebouncedValue;
 use crate::domain::{AnalysisSubject, Workspace};
 use crate::mock_data::MockDataProvider;
 use crate::navigation::{NavigationEntry, NavigationStack};
@@ -22,30 +23,44 @@ use crate::pages::hierarchy::HierarchyState;
 use crate::pages::holdings::HoldingsState;
 use crate::pages::jobs::JobsState;
 use crate::pages::portfolio::PortfolioState;
+use crate::pages::search::SearchState;
 use crate::pages::settings::SettingsState;
 use crate::pages::spreads::SpreadsState;
 use crate::pages::{
     Page, add_instrument, alerts, analytics, charts as charts_page, compare, curves, diffs,
     dividends, documents, etfs, exposure, fund_detail, hierarchy as hierarchy_page, holdings, jobs,
-    portfolio, settings, spreads,
+    portfolio, search, settings, spreads,
 };
 use crate::source::{
     DataKind, SourcePolicy, SourceSelection, mock_available_sources_for, resolve_source_selection,
 };
+use crate::storage::{StorageManager, StorageSummary, StoredAppSettings, StoredUiState};
 use crate::timeseries::TimeSeriesKind;
+use crate::ui::metrics;
 use crate::ui_state::LayoutState;
 use eframe::egui;
 use std::sync::mpsc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 const PREFERENCES_KEY: &str = "mimer.preferences.v1";
+const PREFERENCE_WRITE_DEBOUNCE: Duration = Duration::from_millis(900);
 
 #[derive(Clone, Debug)]
 enum AppAction {
     Open(NavigationEntry),
+    OpenDocumentIndex(usize),
     Plot(PlotRequest),
     Navigate(Page),
     ClearRowOverrides(String),
+    MakeActive {
+        subject: AnalysisSubject,
+        label: String,
+    },
+    Copy {
+        label: String,
+        text: String,
+    },
     Feedback(String),
     Back,
 }
@@ -101,8 +116,12 @@ pub struct MimerApp {
     curves: CurvesState,
     compare: CompareState,
     spreads: SpreadsState,
+    search: SearchState,
     settings: SettingsState,
     layout: LayoutState,
+    storage: Option<StorageManager>,
+    storage_status: String,
+    preference_write: DebouncedValue<AppPreferences>,
     mock_job_message: Option<String>,
     show_about: bool,
 }
@@ -111,7 +130,24 @@ impl MimerApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let provider = MockDataProvider::default();
         let workspaces = provider.load_workspaces();
-        let preferences = AppPreferences::load(cc.storage);
+        let (storage, mut storage_status) = match StorageManager::initialize() {
+            Ok(storage) => {
+                let summary = storage.summary();
+                (Some(storage), format!("READY {}", summary.version_dir))
+            }
+            Err(err) => (None, format!("UNAVAILABLE: {err}")),
+        };
+        let disk_preferences =
+            storage
+                .as_ref()
+                .and_then(|storage| match AppPreferences::load_from_storage(storage) {
+                    Ok(preferences) => preferences,
+                    Err(err) => {
+                        storage_status = format!("READY, preference load skipped: {err}");
+                        None
+                    }
+                });
+        let preferences = disk_preferences.or_else(|| AppPreferences::load(cc.storage));
         let default_workspace_id = workspaces
             .first()
             .map(|workspace| workspace.id.clone())
@@ -134,8 +170,12 @@ impl MimerApp {
         let navigation = NavigationStack::new(home_navigation_entry(&snapshot.workspace));
         let mut settings = SettingsState::default();
         let mut layout = LayoutState::default();
-        if let Some(preferences) = preferences {
+        let mut initial_page = Page::Portfolio;
+        if let Some(preferences) = preferences.as_ref() {
             preferences.apply(&mut settings, &mut layout);
+            if let Some(page) = preferences.active_page {
+                initial_page = page;
+            }
         }
         configure_context(
             &cc.egui_ctx,
@@ -143,6 +183,8 @@ impl MimerApp {
             settings.density,
             settings.zoom_factor,
         );
+        let initial_preferences =
+            AppPreferences::from_state(&selected_workspace_id, &layout, &settings, initial_page);
 
         Self {
             egui_ctx: cc.egui_ctx.clone(),
@@ -150,7 +192,7 @@ impl MimerApp {
             snapshot: LoadState::Loaded(snapshot),
             refresh_receiver: None,
             selected_workspace_id,
-            page: Page::Portfolio,
+            page: initial_page,
             navigation,
             refresh_count: 0,
             command_input: String::new(),
@@ -173,8 +215,12 @@ impl MimerApp {
             curves: CurvesState::default(),
             compare: CompareState::default(),
             spreads: SpreadsState::default(),
+            search: SearchState::default(),
             settings,
             layout,
+            storage,
+            storage_status,
+            preference_write: DebouncedValue::new(initial_preferences, PREFERENCE_WRITE_DEBOUNCE),
             mock_job_message: None,
             show_about: false,
         }
@@ -258,6 +304,52 @@ impl MimerApp {
                 self.command_feedback = "CMD: refresh failed".to_owned();
             }
         }
+    }
+
+    fn current_preferences(&self) -> AppPreferences {
+        AppPreferences::from_state(
+            &self.selected_workspace_id,
+            &self.layout,
+            &self.settings,
+            self.page,
+        )
+    }
+
+    fn schedule_preference_write(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        let preferences = self.current_preferences();
+        if &preferences != self.preference_write.editable_value() {
+            self.preference_write.set_pending(preferences, now);
+        }
+        if let Some(delay) = self.preference_write.remaining_delay(now) {
+            ctx.request_repaint_after(delay);
+        }
+        if self.preference_write.commit_if_due(now) {
+            let preferences = self.preference_write.committed().clone();
+            self.persist_preferences_to_disk(&preferences);
+        }
+    }
+
+    fn persist_preferences_to_disk(&mut self, preferences: &AppPreferences) {
+        let Some(storage) = self.storage.as_ref() else {
+            return;
+        };
+        let (settings, ui_state) = preferences.to_storage_documents();
+        match storage
+            .save_settings(&settings)
+            .and_then(|()| storage.save_ui_state(&ui_state))
+        {
+            Ok(()) => {
+                self.storage_status = format!("READY {}", storage.paths().version_dir().display());
+            }
+            Err(err) => {
+                self.storage_status = format!("WRITE FAILED: {err}");
+            }
+        }
+    }
+
+    fn storage_summary(&self) -> Option<StorageSummary> {
+        self.storage.as_ref().map(StorageManager::summary)
     }
 
     fn apply_portfolio_overrides(&self, snapshot: &mut DashboardSnapshot) -> Option<String> {
@@ -412,6 +504,14 @@ impl MimerApp {
                     ));
                 }
             }
+            Page::Search => {
+                if let Some(result) = self.search.selected_result(snapshot) {
+                    return Some(CopyPayload::new(
+                        result.label.clone(),
+                        search::copy_text_for_result(&result),
+                    ));
+                }
+            }
             Page::Hierarchy
             | Page::FundDetail
             | Page::AddInstrument
@@ -496,6 +596,7 @@ impl MimerApp {
             | Page::Spreads
             | Page::Jobs
             | Page::Diffs
+            | Page::Search
             | Page::Settings
             | Page::AddInstrument => active_from_selected(snapshot),
         }
@@ -560,6 +661,7 @@ impl MimerApp {
             | Page::Alerts
             | Page::Jobs
             | Page::Diffs
+            | Page::Search
             | Page::Settings
             | Page::AddInstrument => DataKind::Facts,
         }
@@ -643,6 +745,7 @@ impl MimerApp {
             | Page::Spreads
             | Page::DocumentViewer
             | Page::Diffs
+            | Page::Search
             | Page::Settings => {}
         }
 
@@ -663,6 +766,11 @@ impl MimerApp {
         if consume_shortcut(ui.ctx(), egui::Key::K) {
             self.focus_command_next_frame = true;
             self.command_feedback = "CMD: focus command".to_owned();
+        }
+        if consume_shortcut(ui.ctx(), egui::Key::F) {
+            self.page = Page::Search;
+            self.search.focus_query_next_frame = true;
+            self.command_feedback = "CMD: opened Search".to_owned();
         }
         if consume_shortcut(ui.ctx(), egui::Key::Plus)
             || consume_shortcut(ui.ctx(), egui::Key::Equals)
@@ -768,6 +876,7 @@ impl MimerApp {
             });
 
             ui.menu_button("Instruments", |ui| {
+                self.menu_nav(ui, "Search", Page::Search);
                 self.menu_nav(ui, "Add / Resolve Instrument", Page::AddInstrument);
                 self.menu_nav(ui, "Open Selected Instrument", Page::FundDetail);
                 self.menu_nav(ui, "Compare Instruments", Page::Compare);
@@ -1008,47 +1117,33 @@ impl MimerApp {
     fn top_toolbar(&mut self, ui: &mut egui::Ui) {
         let mut run_command = false;
         let mut refresh_clicked = false;
-        let toolbar_data = self
-            .snapshot
-            .as_loaded()
-            .map(|snapshot| (snapshot.workspace.name.clone(), snapshot.workspaces.clone()));
+        let mut nav_action = None;
 
         ui.horizontal(|ui| {
-            ui.strong(app_info::APP_NAME);
-            ui.label(egui::RichText::new(app_info::version_label()).weak());
-            ui.separator();
-
-            if let Some((workspace_name, workspaces)) = toolbar_data.as_ref() {
-                ui.label("WS:");
-
-                egui::ComboBox::from_id_salt("workspace_selector")
-                    .selected_text(workspace_name)
-                    .show_ui(ui, |ui| {
-                        for workspace in workspaces {
-                            ui.selectable_value(
-                                &mut self.selected_workspace_id,
-                                workspace.id.clone(),
-                                workspace.name.as_str(),
-                            );
-                        }
-                    });
-
-                ui.separator();
-                if ui.button("Refresh").clicked() {
-                    refresh_clicked = true;
-                }
-            } else {
-                ui.label("WS: unavailable");
-                ui.separator();
+            if ui
+                .add_enabled(self.navigation.can_go_back(), egui::Button::new("<"))
+                .on_hover_text("Back")
+                .clicked()
+            {
+                nav_action = Some(CommandAction::Back);
             }
-
+            if ui
+                .add_enabled(self.navigation.can_go_forward(), egui::Button::new(">"))
+                .on_hover_text("Forward")
+                .clicked()
+            {
+                nav_action = Some(CommandAction::Forward);
+            }
+            if ui.button("Home").on_hover_text("Workspace home").clicked() {
+                nav_action = Some(CommandAction::Home);
+            }
             ui.separator();
-            ui.label("Cmd:");
-            let command_width = (ui.available_width() * 0.42).clamp(280.0, 620.0);
+            ui.label("Command");
+            let command_width = (ui.available_width() - 176.0).clamp(360.0, 980.0);
             let command_response = ui.add_sized(
-                [command_width, 20.0],
+                [command_width, metrics::ROW_HEIGHT_COMPACT],
                 egui::TextEdit::singleline(&mut self.command_input)
-                    .hint_text("ticker / page / command"),
+                    .hint_text("ticker / page / command / search"),
             );
             if self.focus_command_next_frame {
                 command_response.request_focus();
@@ -1077,12 +1172,22 @@ impl MimerApp {
             if ui.button("Go").clicked() {
                 run_command = true;
             }
-            ui.label(egui::RichText::new(&self.command_feedback).weak());
+            if ui
+                .button("Refresh")
+                .on_hover_text("Refresh mock data")
+                .clicked()
+            {
+                refresh_clicked = true;
+            }
             if command_response.has_focus() {
-                ui.label(egui::RichText::new(COMMAND_SUGGESTIONS).weak());
+                ui.label(egui::RichText::new("Enter | Up/Down | / VUSA | Ctrl/Cmd+F").weak());
             }
         });
 
+        if let Some(action) = nav_action {
+            let outcome = self.apply_command_action(action);
+            self.command_feedback = outcome.feedback();
+        }
         if run_command {
             self.execute_command();
         }
@@ -1092,34 +1197,14 @@ impl MimerApp {
     }
 
     fn context_strip(&mut self, ui: &mut egui::Ui) {
-        let mut nav_action = None;
         let active_context = self.active_subject_context();
         ui.horizontal(|ui| {
-            if ui
-                .add_enabled(self.navigation.can_go_back(), egui::Button::new("<"))
-                .on_hover_text("Back")
-                .clicked()
-            {
-                nav_action = Some(CommandAction::Back);
-            }
-            if ui
-                .add_enabled(self.navigation.can_go_forward(), egui::Button::new(">"))
-                .on_hover_text("Forward")
-                .clicked()
-            {
-                nav_action = Some(CommandAction::Forward);
-            }
-            if ui.button("Home").on_hover_text("Workspace home").clicked() {
-                nav_action = Some(CommandAction::Home);
-            }
-            ui.separator();
-            ui.monospace(self.navigation.breadcrumb_label());
+            ui.monospace(self.navigation.breadcrumb_label())
+                .on_hover_text("Breadcrumbs for the navigation stack");
             ui.separator();
 
             match self.snapshot.as_loaded_mut() {
                 Some(snapshot) => {
-                    ui.monospace(format!("WS: {}", snapshot.workspace.name));
-                    ui.separator();
                     if let Some(active) = active_context.as_ref() {
                         ui.monospace(format!("Active: {}", active.label))
                             .on_hover_text(&active.tooltip)
@@ -1136,15 +1221,10 @@ impl MimerApp {
                     }
                 }
                 None => {
-                    ui.monospace("WS: - | Selected: - | Page: -");
+                    ui.monospace("Breadcrumbs: - | Selected: - | Page: -");
                 }
             }
         });
-
-        if let Some(action) = nav_action {
-            let outcome = self.apply_command_action(action);
-            self.command_feedback = outcome.feedback();
-        }
     }
 
     fn status_bar(&self, ui: &mut egui::Ui) {
@@ -1206,6 +1286,27 @@ impl MimerApp {
             ui.separator();
             ui.monospace(format!("Zoom: {}%", self.settings.zoom_percent()))
                 .on_hover_text("View zoom. Use View menu or Ctrl/Cmd + +, -, 0.");
+            ui.separator();
+            let storage_summary = self.storage_summary();
+            let storage_label = storage_summary
+                .as_ref()
+                .map(|summary| format!("Storage: schema {}", summary.schema_version))
+                .unwrap_or_else(|| "Storage: unavailable".to_owned());
+            let storage_tooltip = storage_summary
+                .as_ref()
+                .map(|summary| {
+                    format!(
+                        "{}\nVersion: {}\nConfig: {}\nCache: {}",
+                        self.storage_status,
+                        summary.version_dir,
+                        summary.config_dir,
+                        summary.cache_status
+                    )
+                })
+                .unwrap_or_else(|| self.storage_status.clone());
+            ui.monospace(storage_label)
+                .on_hover_text(storage_tooltip)
+                .on_hover_cursor(egui::CursorIcon::Help);
             ui.separator();
             let history_label = if self.command_history.is_empty() {
                 "cmd hist 0".to_owned()
@@ -1535,6 +1636,7 @@ impl MimerApp {
                 | Page::Spreads
                 | Page::DocumentViewer
                 | Page::Diffs
+                | Page::Search
                 | Page::Settings => {}
             }
 
@@ -1718,7 +1820,10 @@ impl MimerApp {
                     .show(ui, |ui| {
                         for (command, meaning) in [
                             ("Ctrl/Cmd+K", "focus command/search"),
+                            ("Ctrl/Cmd+F", "open Search workspace"),
                             ("Up / Down", "recall command history"),
+                            ("/ VUSA", "open Search with query"),
+                            ("search VUSA", "open Search with query"),
                             ("VUSA", "select ticker and open detail"),
                             ("select JEPG", "select instrument by ticker"),
                             ("goto jobs", "open a page"),
@@ -1803,6 +1908,8 @@ impl MimerApp {
             return;
         }
 
+        let storage_summary = self.storage_summary();
+        let storage_status = self.storage_status.clone();
         egui::Window::new("About Mimer")
             .open(&mut self.show_about)
             .resizable(false)
@@ -1827,6 +1934,18 @@ impl MimerApp {
                         ui.label("Build");
                         ui.monospace(app_info::window_title());
                         ui.end_row();
+                        ui.label("Storage");
+                        ui.monospace(&storage_status);
+                        ui.end_row();
+                        if let Some(summary) = storage_summary.as_ref() {
+                            ui.label("Storage schema");
+                            ui.monospace(summary.schema_version.to_string());
+                            ui.end_row();
+                            ui.label("Version folder");
+                            ui.monospace(&summary.version_dir)
+                                .on_hover_text(&summary.version_dir);
+                            ui.end_row();
+                        }
                     });
                 ui.separator();
                 ui.label("Not financial advice. Data may be mock, stale, incomplete, or manually overridden.");
@@ -1835,6 +1954,7 @@ impl MimerApp {
 
     fn central_content(&mut self, ui: &mut egui::Ui) {
         let mut action = None;
+        let storage_summary = self.storage_summary();
         match &mut self.snapshot {
             LoadState::Idle => {
                 ui.label("Idle");
@@ -1865,10 +1985,12 @@ impl MimerApp {
                     &mut self.curves,
                     &mut self.compare,
                     &mut self.spreads,
+                    &mut self.search,
                     &mut self.settings,
                     &mut self.layout,
                     &mut self.selected_workspace_id,
                     &mut self.mock_job_message,
+                    storage_summary.as_ref(),
                 );
             }
         }
@@ -1883,6 +2005,20 @@ impl MimerApp {
             AppAction::Open(entry) => {
                 self.open_navigation_entry(entry);
             }
+            AppAction::OpenDocumentIndex(index) => {
+                let entry = self.snapshot.as_loaded().and_then(|snapshot| {
+                    snapshot
+                        .documents
+                        .get(index)
+                        .map(|document| document_navigation_entry(snapshot, document))
+                });
+                if let Some(entry) = entry {
+                    self.documents.table.select(index);
+                    self.open_navigation_entry(entry);
+                } else {
+                    self.command_feedback = "CMD: document search result unavailable".to_owned();
+                }
+            }
             AppAction::Plot(request) => {
                 self.open_plot(request);
             }
@@ -1892,6 +2028,16 @@ impl MimerApp {
             }
             AppAction::ClearRowOverrides(listing_id) => {
                 self.clear_row_overrides(&listing_id);
+            }
+            AppAction::MakeActive { subject, label } => {
+                if let Some(snapshot) = self.snapshot.as_loaded_mut() {
+                    apply_subject_selection(snapshot, &subject);
+                }
+                self.command_feedback = format!("ACTIVE: {label}");
+            }
+            AppAction::Copy { label, text } => {
+                let outcome = self.copy_to_clipboard(CopyPayload::new(label, text));
+                self.command_feedback = outcome.feedback();
             }
             AppAction::Feedback(message) => {
                 self.command_feedback = message;
@@ -2071,10 +2217,12 @@ impl MimerApp {
         curves_state: &mut CurvesState,
         compare_state: &mut CompareState,
         spreads_state: &mut SpreadsState,
+        search_state: &mut SearchState,
         settings_state: &mut SettingsState,
         layout_state: &mut LayoutState,
         selected_workspace_id: &mut String,
         mock_job_message: &mut Option<String>,
+        storage_summary: Option<&StorageSummary>,
     ) -> Option<AppAction> {
         match *page {
             Page::Portfolio => {
@@ -2267,6 +2415,11 @@ impl MimerApp {
             Page::Diffs => {
                 diffs::render(ui);
             }
+            Page::Search => {
+                if let Some(action) = search::render(ui, snapshot, search_state) {
+                    return map_search_action(snapshot, action);
+                }
+            }
             Page::Settings => {
                 if let Some(action) = settings::render(
                     ui,
@@ -2274,6 +2427,7 @@ impl MimerApp {
                     layout_state,
                     &snapshot.workspaces,
                     selected_workspace_id,
+                    storage_summary,
                 ) {
                     return Some(AppAction::Feedback(settings_action_feedback(&action)));
                 }
@@ -2305,6 +2459,11 @@ impl MimerApp {
             CommandAction::Navigate(page) => {
                 self.page = page;
                 CommandOutcome::Navigated(page)
+            }
+            CommandAction::Search(query) => {
+                self.search.set_query_now(query.clone());
+                self.page = Page::Search;
+                CommandOutcome::Search(query)
             }
             CommandAction::SelectInstrument {
                 fund_id,
@@ -2755,6 +2914,40 @@ fn map_document_action(
     }
 }
 
+fn map_search_action(
+    snapshot: &DashboardSnapshot,
+    action: search::SearchAction,
+) -> Option<AppAction> {
+    match action {
+        search::SearchAction::Open(result) => {
+            if result.result_type == search::SearchResultType::Document {
+                return result.row_index.map(AppAction::OpenDocumentIndex);
+            }
+            Some(AppAction::Open(
+                NavigationEntry::new(
+                    result.subject.clone(),
+                    result.label.clone(),
+                    result.target_page,
+                )
+                .with_breadcrumbs(vec![
+                    snapshot.workspace.name.clone(),
+                    "Search".to_owned(),
+                    result.label,
+                ]),
+            ))
+        }
+        search::SearchAction::MakeActive(result) => Some(AppAction::MakeActive {
+            subject: result.subject,
+            label: result.label,
+        }),
+        search::SearchAction::Plot(request) => Some(AppAction::Plot(request)),
+        search::SearchAction::Copy { label, text } => Some(AppAction::Copy { label, text }),
+        search::SearchAction::ShowSource(message) => {
+            Some(AppAction::Feedback(format!("SOURCE: {message}")))
+        }
+    }
+}
+
 fn settings_action_feedback(action: &settings::SettingsAction) -> String {
     match action {
         settings::SettingsAction::ThemeChanged(theme) => {
@@ -2768,6 +2961,9 @@ fn settings_action_feedback(action: &settings::SettingsAction) -> String {
         }
         settings::SettingsAction::ZoomChanged(percent) => {
             format!("VIEW: zoom {percent}%")
+        }
+        settings::SettingsAction::StoragePathCopied(label) => {
+            format!("COPIED: storage {label}")
         }
         settings::SettingsAction::PendingApplied => "SETTINGS: saved".to_owned(),
         settings::SettingsAction::PendingReverted => "SETTINGS: reverted".to_owned(),
@@ -2949,9 +3145,10 @@ fn status_legend_entries() -> Vec<(&'static str, &'static str)> {
     ]
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct AppPreferences {
     selected_workspace_id: Option<String>,
+    active_page: Option<Page>,
     show_left_navigation: Option<bool>,
     show_inspector: Option<bool>,
     show_context_strip: Option<bool>,
@@ -2960,6 +3157,11 @@ struct AppPreferences {
     theme: Option<settings::ThemePreference>,
     source_policy: Option<SourcePolicy>,
     zoom_factor: Option<f32>,
+    base_currency: Option<String>,
+    refresh_interval_minutes: Option<u32>,
+    api_base_url: Option<String>,
+    api_auth_mode: Option<AuthMode>,
+    workspace_header_value: Option<String>,
 }
 
 impl AppPreferences {
@@ -2969,13 +3171,67 @@ impl AppPreferences {
             .map(|encoded| Self::decode(&encoded))
     }
 
+    fn load_from_storage(
+        storage: &StorageManager,
+    ) -> Result<Option<Self>, crate::storage::StorageError> {
+        let settings = storage.load_settings()?;
+        let ui_state = storage.load_ui_state()?;
+        Ok(Self::from_storage_documents(settings, ui_state))
+    }
+
+    fn from_storage_documents(
+        settings: Option<StoredAppSettings>,
+        ui_state: Option<StoredUiState>,
+    ) -> Option<Self> {
+        if settings.is_none() && ui_state.is_none() {
+            return None;
+        }
+
+        let mut preferences = Self::default();
+        if let Some(settings) = settings {
+            preferences.theme = settings
+                .theme
+                .as_deref()
+                .and_then(settings::ThemePreference::from_str);
+            preferences.density = settings
+                .density
+                .as_deref()
+                .and_then(settings::DensityPreference::from_str);
+            preferences.zoom_factor = settings.zoom_factor;
+            preferences.source_policy = settings
+                .source_policy
+                .as_deref()
+                .and_then(SourcePolicy::decode);
+            preferences.base_currency = settings.base_currency;
+            preferences.refresh_interval_minutes = settings.refresh_interval_minutes;
+            preferences.api_base_url = settings.api_base_url;
+            preferences.api_auth_mode = settings
+                .api_auth_mode
+                .as_deref()
+                .and_then(auth_mode_from_str);
+            preferences.workspace_header_value = settings.workspace_header_value;
+        }
+        if let Some(ui_state) = ui_state {
+            preferences.selected_workspace_id = ui_state.selected_workspace_id;
+            preferences.active_page = ui_state.last_active_page.as_deref().and_then(page_from_key);
+            preferences.show_left_navigation = ui_state.show_left_navigation;
+            preferences.show_inspector = ui_state.show_inspector;
+            preferences.show_context_strip = ui_state.show_context_strip;
+            preferences.show_status_bar = ui_state.show_status_bar;
+        }
+
+        Some(preferences)
+    }
+
     fn from_state(
         selected_workspace_id: &str,
         layout: &LayoutState,
         settings: &SettingsState,
+        active_page: Page,
     ) -> Self {
         Self {
             selected_workspace_id: Some(selected_workspace_id.to_owned()),
+            active_page: Some(active_page),
             show_left_navigation: Some(layout.show_left_navigation),
             show_inspector: Some(layout.show_inspector),
             show_context_strip: Some(layout.show_context_strip),
@@ -2984,6 +3240,11 @@ impl AppPreferences {
             theme: Some(settings.theme),
             source_policy: Some(settings.source_policy.clone()),
             zoom_factor: Some(settings.zoom_factor),
+            base_currency: Some(settings.base_currency.clone()),
+            refresh_interval_minutes: Some(settings.refresh_interval_minutes),
+            api_base_url: Some(settings.api_config.base_url.clone()),
+            api_auth_mode: Some(settings.api_config.auth_mode),
+            workspace_header_value: Some(settings.api_config.workspace_header_value.clone()),
         }
     }
 
@@ -3012,6 +3273,59 @@ impl AppPreferences {
         if let Some(zoom_factor) = self.zoom_factor {
             settings.set_zoom_factor(zoom_factor);
         }
+        if let Some(base_currency) = self.base_currency.as_ref() {
+            settings.base_currency.clone_from(base_currency);
+            settings.pending_base_currency.clone_from(base_currency);
+        }
+        if let Some(refresh_interval_minutes) = self.refresh_interval_minutes {
+            settings.refresh_interval_minutes = refresh_interval_minutes;
+            settings.pending_refresh_interval_minutes = refresh_interval_minutes;
+        }
+        if let Some(api_base_url) = self.api_base_url.as_ref() {
+            settings.api_config.base_url.clone_from(api_base_url);
+            settings
+                .pending_api_config
+                .base_url
+                .clone_from(api_base_url);
+        }
+        if let Some(api_auth_mode) = self.api_auth_mode {
+            settings.api_config.auth_mode = api_auth_mode;
+            settings.pending_api_config.auth_mode = api_auth_mode;
+        }
+        if let Some(workspace_header_value) = self.workspace_header_value.as_ref() {
+            settings
+                .api_config
+                .workspace_header_value
+                .clone_from(workspace_header_value);
+            settings
+                .pending_api_config
+                .workspace_header_value
+                .clone_from(workspace_header_value);
+        }
+    }
+
+    fn to_storage_documents(&self) -> (StoredAppSettings, StoredUiState) {
+        (
+            StoredAppSettings {
+                theme: self.theme.map(|value| value.as_str().to_owned()),
+                density: self.density.map(|value| value.as_str().to_owned()),
+                zoom_factor: self.zoom_factor.map(settings::clamp_zoom_factor),
+                source_policy: self.source_policy.as_ref().map(SourcePolicy::encode),
+                base_currency: self.base_currency.clone(),
+                refresh_interval_minutes: self.refresh_interval_minutes,
+                api_base_url: self.api_base_url.clone(),
+                api_auth_mode: self.api_auth_mode.map(|value| value.as_str().to_owned()),
+                workspace_header_value: self.workspace_header_value.clone(),
+            },
+            StoredUiState {
+                selected_workspace_id: self.selected_workspace_id.clone(),
+                last_active_page: self.active_page.map(page_to_key).map(str::to_owned),
+                show_left_navigation: self.show_left_navigation,
+                show_inspector: self.show_inspector,
+                show_context_strip: self.show_context_strip,
+                show_status_bar: self.show_status_bar,
+            },
+        )
     }
 
     fn encode(&self) -> String {
@@ -3019,6 +3333,8 @@ impl AppPreferences {
             self.selected_workspace_id
                 .as_ref()
                 .map(|value| format!("workspace={value}")),
+            self.active_page
+                .map(|value| format!("page={}", page_to_key(value))),
             self.show_left_navigation
                 .map(|value| format!("show_left_navigation={}", encode_bool(value))),
             self.show_inspector
@@ -3035,6 +3351,19 @@ impl AppPreferences {
                 .map(|value| format!("source_policy={}", value.encode())),
             self.zoom_factor
                 .map(|value| format!("zoom_factor={:.2}", settings::clamp_zoom_factor(value))),
+            self.base_currency
+                .as_ref()
+                .map(|value| format!("base_currency={value}")),
+            self.refresh_interval_minutes
+                .map(|value| format!("refresh_interval_minutes={value}")),
+            self.api_base_url
+                .as_ref()
+                .map(|value| format!("api_base_url={value}")),
+            self.api_auth_mode
+                .map(|value| format!("api_auth_mode={}", value.as_str())),
+            self.workspace_header_value
+                .as_ref()
+                .map(|value| format!("workspace_header_value={value}")),
         ]
         .into_iter()
         .flatten()
@@ -3051,6 +3380,9 @@ impl AppPreferences {
             match key {
                 "workspace" if !value.trim().is_empty() => {
                     preferences.selected_workspace_id = Some(value.trim().to_owned());
+                }
+                "page" => {
+                    preferences.active_page = page_from_key(value.trim());
                 }
                 "show_left_navigation" => {
                     preferences.show_left_navigation = decode_bool(value);
@@ -3076,6 +3408,21 @@ impl AppPreferences {
                 "zoom_factor" => {
                     preferences.zoom_factor = value.trim().parse::<f32>().ok();
                 }
+                "base_currency" if !value.trim().is_empty() => {
+                    preferences.base_currency = Some(value.trim().to_owned());
+                }
+                "refresh_interval_minutes" => {
+                    preferences.refresh_interval_minutes = value.trim().parse::<u32>().ok();
+                }
+                "api_base_url" if !value.trim().is_empty() => {
+                    preferences.api_base_url = Some(value.trim().to_owned());
+                }
+                "api_auth_mode" => {
+                    preferences.api_auth_mode = auth_mode_from_str(value.trim());
+                }
+                "workspace_header_value" if !value.trim().is_empty() => {
+                    preferences.workspace_header_value = Some(value.trim().to_owned());
+                }
                 _ => {}
             }
         }
@@ -3085,6 +3432,63 @@ impl AppPreferences {
 
 fn encode_bool(value: bool) -> &'static str {
     if value { "1" } else { "0" }
+}
+
+fn page_to_key(page: Page) -> &'static str {
+    match page {
+        Page::Portfolio => "portfolio",
+        Page::Etfs => "etfs",
+        Page::Hierarchy => "hierarchy",
+        Page::FundDetail => "fund_detail",
+        Page::Charts => "charts",
+        Page::AddInstrument => "add_instrument",
+        Page::Dividends => "dividends",
+        Page::Holdings => "holdings",
+        Page::Exposure => "exposure",
+        Page::Alerts => "alerts",
+        Page::Documents => "documents",
+        Page::DocumentViewer => "document_viewer",
+        Page::Jobs => "jobs",
+        Page::Analytics => "analytics",
+        Page::Curves => "curves",
+        Page::Compare => "compare",
+        Page::Spreads => "spreads",
+        Page::Diffs => "changes",
+        Page::Search => "search",
+        Page::Settings => "settings",
+    }
+}
+
+fn page_from_key(value: &str) -> Option<Page> {
+    match value {
+        "portfolio" => Some(Page::Portfolio),
+        "etfs" | "instruments" => Some(Page::Etfs),
+        "hierarchy" => Some(Page::Hierarchy),
+        "fund_detail" | "fund" => Some(Page::FundDetail),
+        "charts" => Some(Page::Charts),
+        "add_instrument" | "add" => Some(Page::AddInstrument),
+        "dividends" => Some(Page::Dividends),
+        "holdings" => Some(Page::Holdings),
+        "exposure" => Some(Page::Exposure),
+        "alerts" => Some(Page::Alerts),
+        "documents" => Some(Page::Documents),
+        "document_viewer" => Some(Page::DocumentViewer),
+        "jobs" => Some(Page::Jobs),
+        "analytics" => Some(Page::Analytics),
+        "curves" => Some(Page::Curves),
+        "compare" => Some(Page::Compare),
+        "spreads" => Some(Page::Spreads),
+        "changes" | "diffs" => Some(Page::Diffs),
+        "search" => Some(Page::Search),
+        "settings" => Some(Page::Settings),
+        _ => None,
+    }
+}
+
+fn auth_mode_from_str(value: &str) -> Option<AuthMode> {
+    AuthMode::ALL
+        .into_iter()
+        .find(|mode| mode.as_str() == value)
 }
 
 fn decode_bool(value: &str) -> Option<bool> {
@@ -3108,30 +3512,30 @@ impl eframe::App for MimerApp {
         let workspace_before = self.selected_workspace_id.clone();
 
         egui::Panel::top("mimer_menu_bar")
-            .exact_size(24.0)
+            .exact_size(metrics::MENU_BAR_HEIGHT)
             .show_inside(ui, |ui| self.top_menu_bar(ui));
 
         egui::Panel::top("mimer_top_toolbar")
-            .exact_size(34.0)
+            .exact_size(metrics::TOOLBAR_HEIGHT)
             .show_inside(ui, |ui| self.top_toolbar(ui));
 
         if self.layout.show_context_strip {
             egui::Panel::top("mimer_context_strip")
-                .exact_size(24.0)
+                .exact_size(metrics::CONTEXT_STRIP_HEIGHT)
                 .show_inside(ui, |ui| self.context_strip(ui));
         }
 
         if self.layout.show_status_bar {
             egui::Panel::bottom("mimer_status_bar")
-                .exact_size(24.0)
+                .exact_size(metrics::STATUS_BAR_HEIGHT)
                 .show_inside(ui, |ui| self.status_bar(ui));
         }
 
         if self.layout.show_left_navigation {
             egui::Panel::left("mimer_left_navigation")
-                .default_size(164.0)
-                .min_size(140.0)
-                .max_size(280.0)
+                .default_size(metrics::LEFT_RAIL_DEFAULT_WIDTH)
+                .min_size(metrics::LEFT_RAIL_MIN_WIDTH)
+                .max_size(metrics::LEFT_RAIL_MAX_WIDTH)
                 .resizable(true)
                 .show_separator_line(true)
                 .show_inside(ui, |ui| self.left_navigation(ui));
@@ -3139,9 +3543,9 @@ impl eframe::App for MimerApp {
 
         if self.layout.show_inspector {
             egui::Panel::right("mimer_right_inspector")
-                .default_size(320.0)
-                .min_size(260.0)
-                .max_size(560.0)
+                .default_size(metrics::INSPECTOR_DEFAULT_WIDTH)
+                .min_size(metrics::INSPECTOR_MIN_WIDTH)
+                .max_size(metrics::INSPECTOR_MAX_WIDTH)
                 .resizable(true)
                 .show_separator_line(true)
                 .show_inside(ui, |ui| self.right_inspector(ui));
@@ -3158,6 +3562,7 @@ impl eframe::App for MimerApp {
         if workspace_before != self.selected_workspace_id {
             self.refresh_data();
         }
+        self.schedule_preference_write(ui.ctx());
         configure_context(
             &self.egui_ctx,
             self.settings.theme,
@@ -3167,9 +3572,15 @@ impl eframe::App for MimerApp {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        let preferences =
-            AppPreferences::from_state(&self.selected_workspace_id, &self.layout, &self.settings);
+        let preferences = AppPreferences::from_state(
+            &self.selected_workspace_id,
+            &self.layout,
+            &self.settings,
+            self.page,
+        );
         storage.set_string(PREFERENCES_KEY, preferences.encode());
+        self.preference_write.set_committed(preferences.clone());
+        self.persist_preferences_to_disk(&preferences);
     }
 }
 

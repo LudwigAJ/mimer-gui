@@ -24,12 +24,15 @@ This is a Rust `egui`/`eframe` GUI project. Keep the interface dense, practical,
 - Do not add backend code in GUI polish tasks.
 - Do not connect directly to Postgres from the GUI.
 - Do not add auth, WebSockets, or async runtimes unless the task explicitly requires it.
+- Do not scatter filesystem paths across the app. App data, config, cache, data, export, log, and tmp paths must go through `src/storage/`.
+- Do not store secrets in config or UI-state JSON. API/auth settings in the GUI are placeholders unless explicitly changed by a backend task.
 - Prefer `egui_extras::TableBuilder` for dense tables when available.
 - Prefer tables for scan/sort/select row-and-column data. Use label/cell blocks only for true summaries, short status panels, and form-like settings.
 - Use `egui::Grid` for compact key/value facts, settings forms, inspector facts, source/provenance summaries, document metadata, selected subject details, and override detail rows. Ensure grid key/value columns have enough width; use truncation plus full-value tooltips/copy actions for long values.
 - Avoid glossy SaaS styling, animation, gradients, decorative cards, and large padding.
 - Preserve the workstation shell: menu bar, command/search, context strip, module rail, main work area, optional inspector, and status bar.
 - Keep command/search roomy. Put mode, API, freshness, source policy, and other operational status in the status bar instead of duplicating them in the header.
+- Keep the command/search row spacious. Back/Forward/Home can be compact; status belongs in the status bar, and active/selected context belongs in the context strip or inspector.
 - Keep status/source/provenance visible for financial data. Prefer compact tags such as `FRESH`, `STALE`, `MOCK`, `SEED`, `SRC: issuer`, and `SRC: mock`.
 - Keep selected context concise in the strip, preferring ticker, then ISIN, then short label. Full selected-subject detail belongs in hover text and/or the inspector.
 - Theme and density changes must visibly apply to the egui `Context`; avoid settings controls that appear to change but do nothing.
@@ -38,7 +41,7 @@ This is a Rust `egui`/`eframe` GUI project. Keep the interface dense, practical,
 - Support source selection/fallback without hiding provenance. If a chosen source is unavailable, fall back visibly to the canonical/default source.
 - Source selectors must be availability-aware by subject and data kind. Normal fallback to an available canonical/default source is not an error; only no available source should look like a warning.
 - Most relevant tables should be sortable with clear asc/desc indicators and stable text/numeric/date-like ordering.
-- Avoid brittle hard-coded widths/heights. Prefer `available_width`, `available_size`, remainder table columns, flexible central-panel layouts, and clean wrapping.
+- Avoid brittle hard-coded widths/heights. Prefer `available_width`, `available_size`, remainder table columns, flexible central-panel layouts, clean wrapping, and `src/ui/metrics.rs` constants where practical.
 - Side panels should be resizable where useful. The inspector needs sensible min/default/max widths and should not make central content unusable.
 - Tooltips should explain compact tags and show full values for truncated/compact labels, especially selected subjects, breadcrumbs, sources, manual overrides, derived values, editable cells, chart series, document hashes/URLs, job status, spread fields, settings controls, and zoom controls.
 - Support clipboard copy and context-menu copy for important table rows, subjects, documents, chart labels, IDs, ISINs, URLs, hashes, and row summaries. Keyboard copy should prefer selected cell, then selected row/subject, then active subject.
@@ -47,10 +50,14 @@ This is a Rust `egui`/`eframe` GUI project. Keep the interface dense, practical,
 - Important rows should have context menus or compact equivalent row actions, especially Portfolio, ETFs/Funds, Documents, and Jobs.
 - Command/search should remain useful for power users; extend it with simple mock commands before adding heavyweight UI.
 - Keep command parsing and command history testable outside egui rendering.
+- Keep Search backend-ready but mock/local until explicitly asked to wire a real backend. Search should remain debounced and should route open/plot/copy/drilldown through `AnalysisSubject`, `PlotRequest`, and `NavigationStack`.
 - Keep table filters simple and page-local unless a reusable abstraction emerges naturally.
 - Preserve the distinction between active subject and selected subject. Active subject drives page-level actions; selected row/cell/subject drives selected actions and clipboard payloads.
 - Preserve local manual overrides through refresh; replay overrides into effective data before hierarchy, chart, or analytics views consume positions.
 - Keep manual overrides local unless explicitly asked otherwise.
+- Avoid writing settings or UI state every frame. Use debounce for search text, settings persistence, config text fields, source search fields, and future expensive filters/requests.
+- Cache can be rebuilt; user-created data must be protected. Cache refresh must not erase local overrides, watchlists, saved views, pinned instruments, or future baskets.
+- Version migrations must be explicit. Copy safe config/user data forward intentionally; do not blindly copy incompatible cache between version folders.
 - Future services/API work must preserve source/status/provenance and freshness fields.
 - Backend work must preserve the fund/listing distinction; ticker is not identity.
 - Time series provided by services should include subject, kind, unit, source, status, and point-level provenance.

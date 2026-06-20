@@ -19,23 +19,62 @@ cargo clippy
 cargo test
 ```
 
+## Local Storage
+
+Mimer now creates a per-OS app data root and a versioned storage folder:
+
+- Windows: `%APPDATA%/Mimer/v0.1.0/`
+- macOS: `~/Library/Application Support/Mimer/v0.1.0/`
+- Linux: `$XDG_DATA_HOME/Mimer/v0.1.0/`, falling back to `~/.local/share/Mimer/v0.1.0/`
+
+The app creates directories eagerly and creates `manifest.json` on first launch. Other files are written when needed:
+
+```text
+Mimer/
+  v0.1.0/
+    manifest.json
+    config/
+      settings.json
+      ui_state.json
+    cache/
+      cache_manifest.json
+      charts/
+      documents/
+      api/
+    data/
+      local_overrides.json
+      saved_views.json
+      watchlists.json
+    exports/
+    logs/
+    tmp/
+```
+
+Current storage format is JSON for manifest, settings, UI state, and small mock/local metadata. SQLite is deferred: the code has cache policy types and a `LocalCache` trait so structured backend caches can later move to SQLite, while large document/PDF payloads should remain filesystem blobs. Cache can be rebuilt; local user data such as overrides, watchlists, saved views, and future baskets must be protected.
+
+Cache policy is modeled by cache kind. Dashboard/search caches are short-lived; fund detail and time series are medium-lived; source capabilities are long-lived; documents are long-lived and should later invalidate by content hash; derived analytics invalidate when inputs, overrides, source policy, or app/schema version changes. Manual overrides are replayed into effective data and are not erased by cache refresh.
+
+Version migration is explicit. Future versions use sibling folders such as `v0.1.0/` and `v0.2.0/`; the migration model can discover previous versions, plan safe config/user-data copy-forward, and rebuild cache rather than blindly copying incompatible cached backend data.
+
 ## Current GUI
 
 - Native title includes app version and mock status, for example `Mimer - v0.1.0-alpha (mock)`.
 - Desktop-style menu bar: Workspace, Instruments, Portfolio, Analytics, Curves, Data, Jobs, View, Help.
-- Command/search row: compact app/version label, workspace selector, refresh, wide command box, command feedback, and keyboard-first command tips.
-- Status bar: workspace, mode, data/API status, base currency, last refresh, running jobs, source policy, command-history count, and latest feedback.
-- Persistent context strip: Back/Forward/Home, breadcrumbs, workspace, compact selected subject, page, and clear selection. Full selected-subject details live in hover text and the inspector.
+- Nav/command row: compact Back/Forward/Home, a roomy command/search field, Go, Refresh, and focused keyboard tips.
+- Status bar: workspace, mode, data/API status, base currency, last refresh, running jobs, source policy, zoom, storage status, command-history count, and latest feedback.
+- Persistent context strip: breadcrumbs, active subject, compact selected subject, page, and clear selection. Full selected-subject details live in hover text and the inspector.
 - Optional module rail, right inspector, context strip, and bottom status bar.
-- Left navigation: Portfolio, ETFs, Hierarchy, Fund Detail, Charts, Add Instrument, Dividends, Holdings, Exposure, Alerts, Documents, Jobs, Analytics, Curves, Compare, Spreads, Changes, Settings. Document Viewer is a drilldown page opened from rows, commands, or navigation history.
+- Left navigation: Portfolio, ETFs, Hierarchy, Fund Detail, Charts, Add Instrument, Dividends, Holdings, Exposure, Alerts, Documents, Jobs, Analytics, Curves, Compare, Spreads, Changes, Search, Settings. Document Viewer is a drilldown page opened from rows, commands, or navigation history.
 - Central pages: table-first ETF/portfolio dashboard views with mock positions, funds, distributions, holdings, exposure, alerts, documents, jobs, and compute diagnostics.
-- Command box: supports examples like `VUSA`, `select JEPG`, `goto jobs`, `plot portfolio`, `plot active`, `plot selected`, `plot VUSA`, `plot nav vs price VUSA`, `plot VUSA vs ISF`, `overlay ISF`, `clear overlays`, `spread VUSA JEPG`, `VUSA - JEPG`, `plot spread VUSA JEPG`, `compare VUSA ISF`, `open active`, `copy active`, `copy selected`, `source`, `sources`, `zoom in`, `zoom out`, `zoom reset`, `open document`, `show overrides`, `clear override`, `clear overrides`, `diagnostics`, `back`, `forward`, `home`, `refresh`, `legend`, and `toggle inspector`.
+- Search page: mock/local search across portfolios, funds, listings, holdings, documents, and jobs with debounced query updates, type/source filters, a results table, preview inspector, double-click open, context-menu Open/Make Active/Plot/Copy/Show Source, and backend-ready result models.
+- Command box: supports examples like `VUSA`, `/ VUSA`, `search VUSA`, `find VUSA`, `select JEPG`, `goto jobs`, `plot portfolio`, `plot active`, `plot selected`, `plot VUSA`, `plot nav vs price VUSA`, `plot VUSA vs ISF`, `overlay ISF`, `clear overlays`, `spread VUSA JEPG`, `VUSA - JEPG`, `plot spread VUSA JEPG`, `compare VUSA ISF`, `open active`, `copy active`, `copy selected`, `source`, `sources`, `zoom in`, `zoom out`, `zoom reset`, `open document`, `show overrides`, `clear override`, `clear overrides`, `diagnostics`, `back`, `forward`, `home`, `refresh`, `legend`, and `toggle inspector`.
 - Command history is session-local. Execute with Enter, then recall previous commands with Up/Down while the command field is focused.
 - Help and no-match feedback show compact suggestions, including right-click row menus, double-click opening, sorting, source selection/fallback, overlays, Back/Forward/Home, and document viewer behavior.
 
 ## Keyboard Workflow
 
 - `Ctrl/Cmd+K`: focus command/search.
+- `Ctrl/Cmd+F`: open the Search workspace and focus its query.
 - `Esc`: clear command text or dismiss transient help/legend windows.
 - `F5` or `Ctrl/Cmd+R`: reload the local mock snapshot and update last-refresh feedback.
 - `Ctrl/Cmd+C`: copy the selected row/cell/subject payload, falling back to the active subject.
@@ -88,6 +127,8 @@ cargo test
 - Theme and density changes apply immediately to the egui context and are persisted with existing shell preferences.
 - Application zoom applies through the egui context, is clamped to a workstation-friendly range, is available from the View menu, command box, Settings, and keyboard shortcuts, and is persisted with shell preferences.
 - API-like text fields and refresh/base-currency edits are pending until Apply; Revert restores active settings. Enter applies pending field edits when focused.
+- Settings and UI-state JSON writes are debounced so typing or panel resizing does not write every frame. App save/exit still forces a final write.
+- Settings/About expose storage root, version folder, config/settings/UI-state/cache/data/export/log paths, schema version, cache status, and migration status. Path actions copy the path; destructive storage reset/clear actions are not implemented without confirmation.
 - Default source policy is mock/local state with options such as Canonical, Issuer preferred, Market data preferred, Manual preferred, and specific-source persistence support.
 - `src/ui_state.rs` contains a lightweight future `WorkspaceView`/`AppModel` sketch so current global settings remain separable from future per-view state such as page, navigation, selection, active plot, and table namespace.
 - The UI distinguishes active subject from selected subject. Active subject drives page-level actions such as `plot active`; selected row/cell/subject drives `copy selected`, `plot selected`, and row-specific context actions.
@@ -104,6 +145,8 @@ cargo test
 
 The GUI should feel like a compact personal financial analysis terminal: dense, source-aware, keyboard-friendly, table-first, flexible under resizing, and built for investigation. Menu and command actions may be mock/no-op while the backend is unstable, but the app should always make data mode, status, freshness, and source/provenance visible.
 
+Top-row layout is intentionally sparse: navigation and command/search live in the command row; active/selected context lives in the context strip and inspector; operational status belongs in the status bar. Shell sizing uses `src/ui/metrics.rs` for common spacing, row heights, panel widths, and breakpoints rather than scattering new magic numbers.
+
 ## Architecture
 
 - `src/app.rs`: `eframe::App` shell, menu/command/status bars, navigation, page routing, and explicit page state.
@@ -116,11 +159,13 @@ The GUI should feel like a compact personal financial analysis terminal: dense, 
 - `src/timeseries.rs`: time-series domain model and lookup helpers.
 - `src/api/`: `DataProvider` boundary plus placeholder API config/provider types and request/response skeletons for future non-blocking loading.
 - `src/command.rs`: testable command matching, command outcomes, and session command history.
+- `src/debounce.rs`: lightweight debounced value helper for search and settings persistence.
 - `src/filter.rs`: shared case-insensitive filter matching helpers.
 - `src/mock_data.rs`: static mock data and mock instrument resolver.
 - `src/pages/`: immediate-mode page rendering only.
 - `src/source.rs`: source-selection, source-policy, and fallback-resolution helpers.
-- `src/ui/`: small UI helpers for key/value grids and validated date input.
+- `src/storage/`: app data path resolution, versioned storage layout, JSON manifest/settings/UI state, cache policy scaffolding, and migration planning.
+- `src/ui/`: small UI helpers for key/value grids, validated date input, and layout metrics.
 - `src/compute/`: non-UI compute stubs for portfolio totals, exposure aggregation, NAV, regressions, curves, and diffs.
 - `src/format.rs`: formatting helpers shared by pages and tests.
 - `src/ui_state.rs`: explicit layout/panel visibility state and future single-view/tab-state sketch.

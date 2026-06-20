@@ -11,6 +11,7 @@ pub enum TableId {
     JobRuns,
     Alerts,
     ChartSeriesData,
+    SearchResults,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

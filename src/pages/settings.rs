@@ -2,6 +2,7 @@ use crate::api::types::{ApiConfig, AuthMode};
 use crate::domain::Workspace;
 use crate::pages::page_heading;
 use crate::source::SourcePolicy;
+use crate::storage::StorageSummary;
 use crate::ui_state::LayoutState;
 use eframe::egui;
 
@@ -153,6 +154,7 @@ pub enum SettingsAction {
     DensityChanged(DensityPreference),
     SourcePolicyChanged(SourcePolicy),
     ZoomChanged(u32),
+    StoragePathCopied(String),
     PendingApplied,
     PendingReverted,
 }
@@ -163,6 +165,7 @@ pub fn render(
     layout: &mut LayoutState,
     workspaces: &[Workspace],
     selected_workspace_id: &mut String,
+    storage_summary: Option<&StorageSummary>,
 ) -> Option<SettingsAction> {
     let mut action = None;
     egui::ScrollArea::vertical()
@@ -357,6 +360,36 @@ pub fn render(
             });
 
             ui.add_space(8.0);
+            if let Some(summary) = storage_summary {
+                ui.label(egui::RichText::new("Storage").strong());
+                egui::Grid::new("settings_storage_grid")
+                    .num_columns(3)
+                    .min_col_width(128.0)
+                    .striped(true)
+                    .show(ui, |ui| {
+                        storage_row(ui, "Root", &summary.app_root, &mut action);
+                        storage_row(ui, "Version", &summary.version_dir, &mut action);
+                        storage_row(ui, "Config", &summary.config_dir, &mut action);
+                        storage_row(ui, "Settings", &summary.settings_file, &mut action);
+                        storage_row(ui, "UI state", &summary.ui_state_file, &mut action);
+                        storage_row(ui, "Cache", &summary.cache_dir, &mut action);
+                        storage_row(ui, "Data", &summary.data_dir, &mut action);
+                        storage_row(ui, "Exports", &summary.exports_dir, &mut action);
+                        storage_row(ui, "Logs", &summary.logs_dir, &mut action);
+                    });
+                ui.horizontal_wrapped(|ui| {
+                    ui.monospace(format!("schema {}", summary.schema_version));
+                    ui.separator();
+                    ui.monospace(&summary.cache_status)
+                        .on_hover_text("SQLite is deferred; cache metadata is JSON and blobs live under cache/.");
+                    ui.separator();
+                    ui.monospace(&summary.migration_status)
+                        .on_hover_text("Copy-forward is explicit. Cache is rebuildable; user data must be protected.");
+                });
+                ui.add_space(8.0);
+            }
+
+            ui.add_space(8.0);
             ui.label(egui::RichText::new("Data status legend").strong());
             egui::Grid::new("settings_status_legend")
                 .num_columns(2)
@@ -391,6 +424,18 @@ fn workspace_label(workspaces: &[Workspace], selected_workspace_id: &str) -> Str
         .find(|workspace| workspace.id == selected_workspace_id)
         .map(|workspace| workspace.name.clone())
         .unwrap_or_else(|| "No workspace".to_owned())
+}
+
+fn storage_row(ui: &mut egui::Ui, label: &str, path: &str, action: &mut Option<SettingsAction>) {
+    ui.label(label);
+    ui.monospace(path)
+        .on_hover_text(path)
+        .on_hover_cursor(egui::CursorIcon::Help);
+    if ui.small_button("Copy").clicked() {
+        ui.copy_text(path.to_owned());
+        *action = Some(SettingsAction::StoragePathCopied(label.to_owned()));
+    }
+    ui.end_row();
 }
 
 #[cfg(test)]

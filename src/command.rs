@@ -2,11 +2,12 @@ use crate::domain::{AnalysisSubject, Fund, FundListing};
 use crate::pages::Page;
 use crate::timeseries::TimeSeriesKind;
 
-pub const COMMAND_SUGGESTIONS: &str = "Try: VUSA | plot active | copy selected | zoom in | source | plot VUSA vs ISF | spread VUSA JEPG | open document | diagnostics | back";
+pub const COMMAND_SUGGESTIONS: &str = "Try: VUSA | / VUSA | plot active | copy selected | zoom in | source | plot VUSA vs ISF | spread VUSA JEPG | open document | diagnostics | back";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommandAction {
     Navigate(Page),
+    Search(String),
     SelectInstrument {
         fund_id: String,
         listing_id: Option<String>,
@@ -80,6 +81,7 @@ pub enum CommandAction {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommandOutcome {
     Navigated(Page),
+    Search(String),
     SelectedInstrument {
         ticker: String,
         fund_id: String,
@@ -115,6 +117,13 @@ impl CommandOutcome {
     pub fn feedback(&self) -> String {
         match self {
             Self::Navigated(page) => format!("CMD: opened {}", page.label()),
+            Self::Search(query) => {
+                if query.trim().is_empty() {
+                    "CMD: opened Search".to_owned()
+                } else {
+                    format!("CMD: search {}", query.trim())
+                }
+            }
             Self::SelectedInstrument { ticker, .. } => format!("CMD: selected {ticker}"),
             Self::AddInstrument(symbol) => format!("CMD: add {symbol}"),
             Self::Compare { left, right } => format!("CMD: compare {left} {right}"),
@@ -207,6 +216,9 @@ pub fn match_command(input: &str, funds: &[Fund]) -> CommandAction {
     }
 
     let normalized = raw.to_ascii_lowercase();
+    if let Some(query) = parse_search_command(raw, &normalized) {
+        return CommandAction::Search(query);
+    }
     match normalized.as_str() {
         "help" | "?" => return CommandAction::ShowHelp,
         "legend" | "data status legend" | "status legend" => return CommandAction::ShowLegend,
@@ -261,6 +273,7 @@ pub fn match_command(input: &str, funds: &[Fund]) -> CommandAction {
         "documents" | "docs" => return CommandAction::Navigate(Page::Documents),
         "curves" => return CommandAction::Navigate(Page::Curves),
         "analytics" => return CommandAction::Navigate(Page::Analytics),
+        "search" | "find" => return CommandAction::Search(String::new()),
         _ => {}
     }
 
@@ -330,6 +343,18 @@ pub fn match_command(input: &str, funds: &[Fund]) -> CommandAction {
     }
 
     CommandAction::NoMatch(raw.to_owned())
+}
+
+fn parse_search_command(raw: &str, normalized: &str) -> Option<String> {
+    if normalized == "/" {
+        return Some(String::new());
+    }
+    for prefix in ["/ ", "search ", "find "] {
+        if normalized.starts_with(prefix) {
+            return Some(raw[prefix.len()..].trim().to_owned());
+        }
+    }
+    None
 }
 
 fn match_plot(raw: &str, rest: &str, funds: &[Fund]) -> CommandAction {
@@ -548,6 +573,7 @@ fn match_page_alias(query: &str) -> Option<Page> {
         "compare" => Some(Page::Compare),
         "spread" | "spreads" | "relative" => Some(Page::Spreads),
         "diff" | "diffs" | "change" | "changes" => Some(Page::Diffs),
+        "search" | "find" => Some(Page::Search),
         "settings" | "prefs" => Some(Page::Settings),
         _ => None,
     }
@@ -675,6 +701,18 @@ mod tests {
         assert_eq!(
             match_command("open selected", &[]),
             CommandAction::OpenSelected
+        );
+        assert_eq!(
+            match_command("search VUSA", &[]),
+            CommandAction::Search("VUSA".to_owned())
+        );
+        assert_eq!(
+            match_command("/ VUSA", &[]),
+            CommandAction::Search("VUSA".to_owned())
+        );
+        assert_eq!(
+            match_command("find VUSA", &[]),
+            CommandAction::Search("VUSA".to_owned())
         );
         assert_eq!(match_command("open active", &[]), CommandAction::OpenActive);
         assert_eq!(
