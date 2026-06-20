@@ -1,0 +1,2474 @@
+use crate::api::client::DataProvider;
+use crate::api::types::{ApiConnectionStatus, DataMode};
+use crate::app_model::{DashboardSnapshot, LoadState, RefreshStatus, SelectedInstrument};
+use crate::charts::{ChartPanelState, PlotRequest};
+use crate::command::{
+    COMMAND_SUGGESTIONS, CommandAction, CommandHistory, CommandOutcome, match_command,
+};
+use crate::compute::portfolio::{apply_position_overrides, build_investable_tree};
+use crate::domain::{AnalysisSubject, Workspace};
+use crate::mock_data::MockDataProvider;
+use crate::navigation::{NavigationEntry, NavigationStack};
+use crate::pages::add_instrument::AddInstrumentState;
+use crate::pages::alerts::AlertsState;
+use crate::pages::compare::CompareState;
+use crate::pages::curves::CurvesState;
+use crate::pages::dividends::DividendsState;
+use crate::pages::documents::DocumentsState;
+use crate::pages::etfs::EtfsState;
+use crate::pages::fund_detail::FundDetailState;
+use crate::pages::hierarchy::HierarchyState;
+use crate::pages::holdings::HoldingsState;
+use crate::pages::jobs::JobsState;
+use crate::pages::portfolio::PortfolioState;
+use crate::pages::settings::SettingsState;
+use crate::pages::{
+    Page, add_instrument, alerts, analytics, charts as charts_page, compare, curves, diffs,
+    dividends, documents, etfs, exposure, fund_detail, hierarchy as hierarchy_page, holdings, jobs,
+    portfolio, settings,
+};
+use crate::timeseries::TimeSeriesKind;
+use crate::ui_state::LayoutState;
+use eframe::egui;
+use std::sync::mpsc;
+use std::thread;
+
+const PREFERENCES_KEY: &str = "mimer.preferences.v1";
+
+#[derive(Clone, Debug)]
+enum AppAction {
+    Open(NavigationEntry),
+    Plot(PlotRequest),
+    Navigate(Page),
+    ClearRowOverrides(String),
+    Feedback(String),
+}
+
+pub struct MimerApp {
+    egui_ctx: egui::Context,
+    provider: MockDataProvider,
+    snapshot: LoadState<DashboardSnapshot>,
+    refresh_receiver: Option<mpsc::Receiver<DashboardSnapshot>>,
+    selected_workspace_id: String,
+    page: Page,
+    navigation: NavigationStack,
+    refresh_count: u32,
+    command_input: String,
+    command_feedback: String,
+    command_history: CommandHistory,
+    focus_command_next_frame: bool,
+    show_command_help: bool,
+    show_status_legend: bool,
+    add_instrument: AddInstrumentState,
+    alerts: AlertsState,
+    portfolio: PortfolioState,
+    hierarchy: HierarchyState,
+    charts: ChartPanelState,
+    etfs: EtfsState,
+    dividends: DividendsState,
+    documents: DocumentsState,
+    fund_detail: FundDetailState,
+    holdings: HoldingsState,
+    jobs: JobsState,
+    curves: CurvesState,
+    compare: CompareState,
+    settings: SettingsState,
+    layout: LayoutState,
+    mock_job_message: Option<String>,
+}
+
+impl MimerApp {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        configure_context(&cc.egui_ctx);
+
+        let provider = MockDataProvider::default();
+        let workspaces = provider.load_workspaces();
+        let preferences = AppPreferences::load(cc.storage);
+        let default_workspace_id = workspaces
+            .first()
+            .map(|workspace| workspace.id.clone())
+            .unwrap_or_else(|| "workspace-main".to_owned());
+        let selected_workspace_id = preferences
+            .as_ref()
+            .and_then(|preferences| preferences.selected_workspace_id.clone())
+            .filter(|workspace_id| {
+                workspaces
+                    .iter()
+                    .any(|workspace| workspace.id == *workspace_id)
+            })
+            .unwrap_or(default_workspace_id);
+        let snapshot = load_snapshot(
+            &provider,
+            &selected_workspace_id,
+            SelectedInstrument::default(),
+            "2026-06-20 12:00 mock".to_owned(),
+        );
+        let navigation = NavigationStack::new(home_navigation_entry(&snapshot.workspace));
+        let mut settings = SettingsState::default();
+        let mut layout = LayoutState::default();
+        if let Some(preferences) = preferences {
+            preferences.apply(&mut settings, &mut layout);
+        }
+
+        Self {
+            egui_ctx: cc.egui_ctx.clone(),
+            provider,
+            snapshot: LoadState::Loaded(snapshot),
+            refresh_receiver: None,
+            selected_workspace_id,
+            page: Page::Portfolio,
+            navigation,
+            refresh_count: 0,
+            command_input: String::new(),
+            command_feedback: COMMAND_SUGGESTIONS.to_owned(),
+            command_history: CommandHistory::default(),
+            focus_command_next_frame: false,
+            show_command_help: false,
+            show_status_legend: false,
+            add_instrument: AddInstrumentState::default(),
+            alerts: AlertsState::default(),
+            portfolio: PortfolioState::default(),
+            hierarchy: HierarchyState::default(),
+            charts: ChartPanelState::default(),
+            etfs: EtfsState::default(),
+            dividends: DividendsState::default(),
+            documents: DocumentsState::default(),
+            fund_detail: FundDetailState::default(),
+            holdings: HoldingsState::default(),
+            jobs: JobsState::default(),
+            curves: CurvesState::default(),
+            compare: CompareState::default(),
+            settings,
+            layout,
+            mock_job_message: None,
+        }
+    }
+
+    fn refresh_data(&mut self) {
+        if self.refresh_receiver.is_some() {
+            self.command_feedback = "CMD: refresh already running".to_owned();
+            return;
+        }
+
+        self.refresh_count = self.refresh_count.saturating_add(1);
+        let selected = self
+            .snapshot
+            .as_loaded()
+            .map(|snapshot| snapshot.selected.clone())
+            .unwrap_or_default();
+        let refresh_time = format!("2026-06-20 12:{:02} mock", self.refresh_count % 60);
+        let provider = self.provider.clone();
+        let workspace_id = self.selected_workspace_id.clone();
+        let (sender, receiver) = mpsc::channel();
+        let ctx = self.egui_ctx.clone();
+
+        if let Some(snapshot) = self.snapshot.as_loaded_mut() {
+            snapshot.data_status = RefreshStatus::Refreshing;
+        } else {
+            self.snapshot = LoadState::Loading;
+        }
+
+        thread::spawn(move || {
+            let snapshot = load_snapshot(&provider, &workspace_id, selected, refresh_time);
+            if sender.send(snapshot).is_ok() {
+                ctx.request_repaint();
+            }
+        });
+
+        self.refresh_receiver = Some(receiver);
+        self.command_feedback = CommandOutcome::Refreshed.feedback();
+    }
+
+    fn poll_refresh_worker(&mut self) {
+        let Some(result) = self.refresh_receiver.as_ref().map(mpsc::Receiver::try_recv) else {
+            return;
+        };
+
+        match result {
+            Ok(mut snapshot) => {
+                self.refresh_receiver = None;
+                if snapshot.workspace.id != self.selected_workspace_id {
+                    self.command_feedback =
+                        "CMD: discarded stale refresh; queued current workspace".to_owned();
+                    self.refresh_data();
+                    return;
+                }
+                let workspace_changed = self
+                    .snapshot
+                    .as_loaded()
+                    .is_none_or(|current| current.workspace.id != snapshot.workspace.id);
+                let override_result = self.apply_portfolio_overrides(&mut snapshot);
+                if workspace_changed {
+                    self.navigation =
+                        NavigationStack::new(home_navigation_entry(&snapshot.workspace));
+                    self.page = Page::Portfolio;
+                }
+                self.snapshot = LoadState::Loaded(snapshot);
+                self.command_feedback = override_result.unwrap_or_else(|| {
+                    if self.portfolio.overrides.is_empty() {
+                        "CMD: refreshed mock data".to_owned()
+                    } else {
+                        format!(
+                            "CMD: refreshed mock data | MANUAL {}",
+                            self.portfolio.overrides.len()
+                        )
+                    }
+                });
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.refresh_receiver = None;
+                self.snapshot = LoadState::Error("mock refresh worker disconnected".to_owned());
+                self.command_feedback = "CMD: refresh failed".to_owned();
+            }
+        }
+    }
+
+    fn apply_portfolio_overrides(&self, snapshot: &mut DashboardSnapshot) -> Option<String> {
+        if self.portfolio.overrides.is_empty() {
+            return None;
+        }
+
+        match apply_position_overrides(
+            &mut snapshot.positions,
+            &snapshot.portfolio_summary.base_currency,
+            &self.portfolio.overrides,
+        ) {
+            Ok(summary) => {
+                snapshot.portfolio_summary = summary;
+                snapshot.portfolio_tree = build_investable_tree(
+                    &snapshot.workspace,
+                    &snapshot.portfolio_summary,
+                    &snapshot.positions,
+                    &snapshot.funds,
+                    &snapshot.holdings,
+                );
+                None
+            }
+            Err(err) => Some(format!(
+                "CMD: refresh loaded, override replay failed: {err}"
+            )),
+        }
+    }
+
+    fn cancel_active_edit(&mut self) -> bool {
+        match self.page {
+            Page::Portfolio if self.portfolio.table.edit.is_editing() => {
+                self.portfolio.table.edit.cancel();
+                self.portfolio.edit_error = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn handle_table_keyboard(&mut self, ctx: &egui::Context) {
+        let mut pending_page = None;
+        let mut feedback = None;
+
+        let Some(snapshot) = self.snapshot.as_loaded_mut() else {
+            return;
+        };
+
+        match self.page {
+            Page::Portfolio => {
+                if portfolio::handle_keyboard(
+                    ctx,
+                    &snapshot.positions,
+                    &mut snapshot.selected,
+                    &mut self.portfolio,
+                ) {
+                    pending_page = Some(Page::FundDetail);
+                    feedback = Some(CommandOutcome::Navigated(Page::FundDetail).feedback());
+                }
+            }
+            Page::Etfs => {
+                if etfs::handle_keyboard(
+                    ctx,
+                    &snapshot.funds,
+                    &mut snapshot.selected,
+                    &mut self.etfs,
+                ) {
+                    pending_page = Some(Page::FundDetail);
+                    feedback = Some(CommandOutcome::Navigated(Page::FundDetail).feedback());
+                }
+            }
+            Page::Jobs => {
+                if jobs::handle_keyboard(
+                    ctx,
+                    &snapshot.scheduled_jobs,
+                    &snapshot.job_runs,
+                    &mut self.mock_job_message,
+                    &mut self.jobs,
+                ) {
+                    feedback = self.mock_job_message.clone();
+                }
+            }
+            Page::Documents => {
+                if documents::handle_keyboard(
+                    ctx,
+                    &snapshot.documents,
+                    &snapshot.funds,
+                    &mut snapshot.selected,
+                    &mut self.documents,
+                ) {
+                    pending_page = Some(Page::Diffs);
+                    feedback = Some(CommandOutcome::Navigated(Page::Diffs).feedback());
+                }
+            }
+            Page::Alerts => {
+                if alerts::handle_keyboard(
+                    ctx,
+                    &snapshot.alerts,
+                    &snapshot.funds,
+                    &mut snapshot.selected,
+                    &mut self.alerts,
+                ) {
+                    feedback = Some("CMD: selected alert instrument".to_owned());
+                }
+            }
+            Page::FundDetail
+            | Page::Hierarchy
+            | Page::Charts
+            | Page::AddInstrument
+            | Page::Dividends
+            | Page::Holdings
+            | Page::Exposure
+            | Page::Analytics
+            | Page::Curves
+            | Page::Compare
+            | Page::Diffs
+            | Page::Settings => {}
+        }
+
+        if let Some(page) = pending_page {
+            if page == Page::FundDetail
+                && let Some(entry) = selected_navigation_entry(snapshot, page)
+            {
+                self.navigation.open(entry);
+            }
+            self.page = page;
+        }
+        if let Some(feedback) = feedback {
+            self.command_feedback = feedback;
+        }
+    }
+
+    fn handle_shortcuts(&mut self, ui: &egui::Ui) {
+        if consume_shortcut(ui.ctx(), egui::Key::K) {
+            self.focus_command_next_frame = true;
+            self.command_feedback = "CMD: focus command".to_owned();
+        }
+        if ui
+            .ctx()
+            .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::F5))
+            || consume_shortcut(ui.ctx(), egui::Key::R)
+        {
+            self.refresh_data();
+        }
+        if consume_shortcut(ui.ctx(), egui::Key::Num1) {
+            self.page = Page::Portfolio;
+            self.command_feedback = CommandOutcome::Navigated(Page::Portfolio).feedback();
+        }
+        if consume_shortcut(ui.ctx(), egui::Key::Num2) {
+            self.page = Page::Etfs;
+            self.command_feedback = CommandOutcome::Navigated(Page::Etfs).feedback();
+        }
+        if consume_shortcut(ui.ctx(), egui::Key::Num3) {
+            self.page = Page::FundDetail;
+            self.command_feedback = CommandOutcome::Navigated(Page::FundDetail).feedback();
+        }
+        if consume_shortcut(ui.ctx(), egui::Key::Num4) {
+            self.page = Page::Jobs;
+            self.command_feedback = CommandOutcome::Navigated(Page::Jobs).feedback();
+        }
+        if consume_shortcut(ui.ctx(), egui::Key::Num5) {
+            self.page = Page::Alerts;
+            self.command_feedback = CommandOutcome::Navigated(Page::Alerts).feedback();
+        }
+        if consume_shortcut(ui.ctx(), egui::Key::Num6) {
+            self.page = Page::Documents;
+            self.command_feedback = CommandOutcome::Navigated(Page::Documents).feedback();
+        }
+        if consume_shortcut(ui.ctx(), egui::Key::I) {
+            self.layout.show_inspector = !self.layout.show_inspector;
+            self.command_feedback =
+                CommandOutcome::Toggled("inspector", self.layout.show_inspector).feedback();
+        }
+        if consume_shortcut(ui.ctx(), egui::Key::B) {
+            self.layout.show_left_navigation = !self.layout.show_left_navigation;
+            self.command_feedback =
+                CommandOutcome::Toggled("left navigation", self.layout.show_left_navigation)
+                    .feedback();
+        }
+        if ui
+            .ctx()
+            .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            if self.cancel_active_edit() {
+                self.command_feedback = "CMD: cancelled edit".to_owned();
+            } else {
+                self.show_command_help = false;
+                self.show_status_legend = false;
+                if self.command_input.is_empty() {
+                    self.command_feedback = "CMD: cleared message".to_owned();
+                } else {
+                    self.command_input.clear();
+                    self.command_feedback = "CMD: cleared command".to_owned();
+                }
+            }
+        }
+
+        self.handle_table_keyboard(ui.ctx());
+    }
+
+    fn top_menu_bar(&mut self, ui: &mut egui::Ui) {
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button("Workspace", |ui| {
+                self.menu_nav(ui, "Switch Workspace", Page::Settings);
+                self.menu_nav(ui, "Workspace Settings", Page::Settings);
+                self.menu_mock(ui, "Import Portfolio CSV", "MOCK import portfolio CSV");
+                self.menu_mock(
+                    ui,
+                    "Export Workspace Snapshot",
+                    "MOCK export workspace snapshot",
+                );
+                if ui.button("Refresh Workspace").clicked() {
+                    self.refresh_data();
+                    ui.close();
+                }
+                if ui.button("Quit").clicked() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    ui.close();
+                }
+            });
+
+            ui.menu_button("Instruments", |ui| {
+                self.menu_nav(ui, "Add / Resolve Instrument", Page::AddInstrument);
+                self.menu_nav(ui, "Open Selected Instrument", Page::FundDetail);
+                self.menu_nav(ui, "Compare Instruments", Page::Compare);
+                self.menu_nav(ui, "View Holdings", Page::Holdings);
+                self.menu_nav(ui, "View Distributions", Page::Dividends);
+                self.menu_nav(ui, "View Documents", Page::Documents);
+                self.menu_mock(ui, "Pin Instrument", "MOCK pinned selected instrument");
+                if ui.button("Clear Selection").clicked() {
+                    if let Some(snapshot) = self.snapshot.as_loaded_mut() {
+                        snapshot.selected.clear();
+                    }
+                    self.command_feedback = "DONE clear selection".to_owned();
+                    ui.close();
+                }
+            });
+
+            ui.menu_button("Portfolio", |ui| {
+                self.menu_nav(ui, "Portfolio Summary", Page::Portfolio);
+                self.menu_nav(ui, "Positions", Page::Portfolio);
+                self.menu_nav(ui, "Portfolio Hierarchy", Page::Hierarchy);
+                self.menu_nav(ui, "Income Projection", Page::Dividends);
+                self.menu_nav(ui, "Exposure Breakdown", Page::Exposure);
+                if ui.button("Plot Portfolio Value").clicked() {
+                    if let Some(snapshot) = self.snapshot.as_loaded() {
+                        self.open_plot(PlotRequest::new(
+                            AnalysisSubject::WorkspacePortfolio(snapshot.workspace.id.clone()),
+                            TimeSeriesKind::PortfolioValue,
+                            format!("{} value", snapshot.workspace.name),
+                        ));
+                    }
+                    ui.close();
+                }
+                self.menu_mock(
+                    ui,
+                    "Recompute Mock Analytics",
+                    "DONE recompute mock analytics",
+                );
+                self.menu_mock(ui, "Export Positions Table", "MOCK export positions table");
+            });
+
+            ui.menu_button("Analytics", |ui| {
+                self.menu_nav(ui, "Open Analytics", Page::Analytics);
+                self.menu_nav(ui, "Open Charts", Page::Charts);
+                self.menu_mock(ui, "Run Mock Regression", "QUEUED mock regression");
+                self.menu_nav(ui, "Open NAV Calculator", Page::Analytics);
+                self.menu_nav(ui, "Open Pricing Sandbox", Page::Analytics);
+                self.menu_mock(
+                    ui,
+                    "Explain Selected Number",
+                    "MOCK explain selected number",
+                );
+                self.menu_nav(ui, "Show Stale Data Diagnostics", Page::Analytics);
+            });
+
+            ui.menu_button("Curves", |ui| {
+                self.menu_nav(ui, "Open Curves", Page::Curves);
+                self.menu_nav(ui, "New Curve View", Page::Curves);
+                self.menu_nav(ui, "Compare Curve Snapshots", Page::Curves);
+                self.menu_mock(
+                    ui,
+                    "Toggle Zero / Discount / Par / Spread",
+                    "MOCK curve type toggle",
+                );
+                self.menu_mock(ui, "Export Curve Table", "MOCK export curve table");
+            });
+
+            ui.menu_button("Data", |ui| {
+                if ui.button("Refresh All").clicked() {
+                    self.refresh_data();
+                    ui.close();
+                }
+                self.menu_mock(ui, "Refresh Prices", "QUEUED price refresh");
+                self.menu_mock(ui, "Refresh FX", "QUEUED FX refresh");
+                self.menu_mock(ui, "Refresh Holdings", "QUEUED holdings refresh");
+                self.menu_mock(ui, "Refresh Documents", "QUEUED document refresh");
+                self.menu_mock(
+                    ui,
+                    "View Data Sources",
+                    "MOCK data sources are visible in tables",
+                );
+                self.menu_mock(ui, "View Provenance", "MOCK provenance tags enabled");
+                self.menu_nav(ui, "Show Manual Overrides", Page::Analytics);
+                self.menu_nav(ui, "Show Diagnostics", Page::Analytics);
+                self.menu_mock(
+                    ui,
+                    "Show Source Conflicts",
+                    "MOCK source conflicts in diagnostics",
+                );
+            });
+
+            ui.menu_button("Jobs", |ui| {
+                self.menu_nav(ui, "Scheduled Jobs", Page::Jobs);
+                self.menu_nav(ui, "Recent Job Runs", Page::Jobs);
+                self.menu_run_job(ui, "Run Selected Job", "SELECTED_JOB");
+                self.menu_run_job(ui, "Run Price Ingestion", "PRICE_INGESTION");
+                self.menu_run_job(ui, "Run FX Ingestion", "FX_INGESTION");
+                self.menu_nav(ui, "Show Job Logs", Page::Jobs);
+            });
+
+            ui.menu_button("View", |ui| {
+                if ui
+                    .checkbox(
+                        &mut self.layout.show_left_navigation,
+                        "Toggle Left Navigation",
+                    )
+                    .clicked()
+                {
+                    self.command_feedback = "DONE toggle left navigation".to_owned();
+                }
+                if ui
+                    .checkbox(&mut self.layout.show_inspector, "Toggle Inspector")
+                    .clicked()
+                {
+                    self.command_feedback = "DONE toggle inspector".to_owned();
+                }
+                if ui
+                    .checkbox(&mut self.layout.show_context_strip, "Toggle Context Strip")
+                    .clicked()
+                {
+                    self.command_feedback = "DONE toggle context strip".to_owned();
+                }
+                if ui
+                    .checkbox(&mut self.layout.show_status_bar, "Toggle Status Bar")
+                    .clicked()
+                {
+                    self.command_feedback = "DONE toggle status bar".to_owned();
+                }
+                if ui.button("Compact Density").clicked() {
+                    self.settings.density = settings::DensityPreference::Compact;
+                    self.command_feedback = "DONE compact density".to_owned();
+                    ui.close();
+                }
+                if ui.button("Comfortable Density").clicked() {
+                    self.settings.density = settings::DensityPreference::Comfortable;
+                    self.command_feedback = "DONE comfortable density".to_owned();
+                    ui.close();
+                }
+                if ui.button("Dark Mode").clicked() {
+                    self.settings.theme = settings::ThemePreference::Dark;
+                    self.command_feedback = "DONE dark mode preference".to_owned();
+                    ui.close();
+                }
+                if ui.button("Reset Layout").clicked() {
+                    self.layout = LayoutState::default();
+                    self.command_feedback = "DONE reset layout".to_owned();
+                    ui.close();
+                }
+            });
+
+            ui.menu_button("Help", |ui| {
+                if ui.button("Keyboard Shortcuts").clicked() {
+                    self.show_command_help = true;
+                    self.command_feedback = CommandOutcome::Help.feedback();
+                    ui.close();
+                }
+                if ui.button("Command Examples").clicked() {
+                    self.show_command_help = true;
+                    self.command_feedback = CommandOutcome::Help.feedback();
+                    ui.close();
+                }
+                if ui.button("Chart Commands").clicked() {
+                    self.show_command_help = true;
+                    self.command_feedback = "CMD: chart commands opened".to_owned();
+                    ui.close();
+                }
+                if ui.button("Navigation Commands").clicked() {
+                    self.show_command_help = true;
+                    self.command_feedback = "CMD: navigation commands opened".to_owned();
+                    ui.close();
+                }
+                if ui.button("Override Behaviour").clicked() {
+                    self.show_command_help = true;
+                    self.command_feedback = "CMD: override behaviour opened".to_owned();
+                    ui.close();
+                }
+                if ui.button("Data Status Legend").clicked() {
+                    self.show_status_legend = true;
+                    self.command_feedback = CommandOutcome::Legend.feedback();
+                    ui.close();
+                }
+                self.menu_mock(ui, "About", "Mimer workstation mock GUI");
+            });
+        });
+    }
+
+    fn menu_nav(&mut self, ui: &mut egui::Ui, label: &str, page: Page) {
+        if ui.button(label).clicked() {
+            self.page = page;
+            self.command_feedback = format!("DONE open {}", page.label());
+            ui.close();
+        }
+    }
+
+    fn menu_mock(&mut self, ui: &mut egui::Ui, label: &str, feedback: &str) {
+        if ui.button(label).clicked() {
+            self.command_feedback = feedback.to_owned();
+            ui.close();
+        }
+    }
+
+    fn menu_run_job(&mut self, ui: &mut egui::Ui, label: &str, job_name: &str) {
+        if ui.button(label).clicked() {
+            self.page = Page::Jobs;
+            let message = format!("QUEUED mock job {job_name}");
+            self.mock_job_message = Some(message.clone());
+            self.command_feedback = message;
+            ui.close();
+        }
+    }
+
+    fn top_toolbar(&mut self, ui: &mut egui::Ui) {
+        let mut run_command = false;
+        let mut refresh_clicked = false;
+        let toolbar_data = self.snapshot.as_loaded().map(|snapshot| {
+            (
+                snapshot.data_mode.as_str(),
+                snapshot.data_status.as_str(),
+                ApiConnectionStatus::DisconnectedMock.as_str(),
+                snapshot.workspace.name.clone(),
+                snapshot.workspaces.clone(),
+                snapshot.last_refresh_at.clone(),
+            )
+        });
+
+        ui.horizontal(|ui| {
+            ui.strong("Mimer");
+            ui.separator();
+
+            if let Some((
+                data_mode,
+                data_status,
+                api_status,
+                workspace_name,
+                workspaces,
+                last_refresh_at,
+            )) = toolbar_data.as_ref()
+            {
+                ui.label(format!("Mode: {data_mode}"));
+                ui.separator();
+                ui.label(format!("Data: {data_status}"));
+                ui.separator();
+                ui.label(format!("API: {api_status}"));
+                ui.separator();
+                ui.label("WS:");
+
+                egui::ComboBox::from_id_salt("workspace_selector")
+                    .selected_text(workspace_name)
+                    .show_ui(ui, |ui| {
+                        for workspace in workspaces {
+                            ui.selectable_value(
+                                &mut self.selected_workspace_id,
+                                workspace.id.clone(),
+                                workspace.name.as_str(),
+                            );
+                        }
+                    });
+
+                ui.separator();
+                if ui.button("Refresh").clicked() {
+                    refresh_clicked = true;
+                }
+
+                ui.separator();
+                ui.label(format!("Ref: {last_refresh_at}"));
+            } else {
+                ui.label("Mode: unavailable");
+                ui.separator();
+            }
+
+            ui.separator();
+            ui.label("Cmd:");
+            let command_response = ui.add_sized(
+                [260.0, 20.0],
+                egui::TextEdit::singleline(&mut self.command_input)
+                    .hint_text("ticker / page / command"),
+            );
+            if self.focus_command_next_frame {
+                command_response.request_focus();
+                self.focus_command_next_frame = false;
+            }
+            if command_response.has_focus()
+                && ui
+                    .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp))
+                && let Some(command) = self.command_history.previous()
+            {
+                self.command_input = command.to_owned();
+            }
+            if command_response.has_focus()
+                && ui.input_mut(|input| {
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)
+                })
+                && let Some(command) = self.command_history.next()
+            {
+                self.command_input = command.to_owned();
+            }
+            if command_response.lost_focus()
+                && ui.input(|input| input.key_pressed(egui::Key::Enter))
+            {
+                run_command = true;
+            }
+            if ui.button("Go").clicked() {
+                run_command = true;
+            }
+            ui.label(egui::RichText::new(&self.command_feedback).weak());
+            if command_response.has_focus() {
+                ui.label(egui::RichText::new(COMMAND_SUGGESTIONS).weak());
+            }
+        });
+
+        if run_command {
+            self.execute_command();
+        }
+        if refresh_clicked {
+            self.refresh_data();
+        }
+    }
+
+    fn context_strip(&mut self, ui: &mut egui::Ui) {
+        let mut nav_action = None;
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(self.navigation.can_go_back(), egui::Button::new("<"))
+                .on_hover_text("Back")
+                .clicked()
+            {
+                nav_action = Some(CommandAction::Back);
+            }
+            if ui
+                .add_enabled(self.navigation.can_go_forward(), egui::Button::new(">"))
+                .on_hover_text("Forward")
+                .clicked()
+            {
+                nav_action = Some(CommandAction::Forward);
+            }
+            if ui.button("Home").on_hover_text("Workspace home").clicked() {
+                nav_action = Some(CommandAction::Home);
+            }
+            ui.separator();
+            ui.monospace(self.navigation.breadcrumb_label());
+            ui.separator();
+
+            match self.snapshot.as_loaded_mut() {
+                Some(snapshot) => {
+                    ui.monospace(format!("WS: {}", snapshot.workspace.name));
+                    ui.separator();
+                    if snapshot.selected.is_empty() {
+                        ui.monospace(format!(
+                            "Selected: - | Mode: {} | API: {}",
+                            snapshot.data_mode.as_str(),
+                            ApiConnectionStatus::DisconnectedMock.as_str()
+                        ));
+                    } else {
+                        ui.monospace(snapshot.selected_context_label());
+                    }
+                    if !snapshot.selected.is_empty() && ui.button("Clear").clicked() {
+                        snapshot.selected.clear();
+                    }
+                }
+                None => {
+                    ui.monospace("WS: - | Selected: - | Mode: Mock | API: Disconnected");
+                }
+            }
+        });
+
+        if let Some(action) = nav_action {
+            let outcome = self.apply_command_action(action);
+            self.command_feedback = outcome.feedback();
+        }
+    }
+
+    fn status_bar(&self, ui: &mut egui::Ui) {
+        let running_jobs = self
+            .snapshot
+            .as_loaded()
+            .map(|snapshot| {
+                snapshot
+                    .job_runs
+                    .iter()
+                    .filter(|run| run.status == crate::domain::JobStatus::Running)
+                    .count()
+            })
+            .unwrap_or_default();
+        let last_refresh = self
+            .snapshot
+            .as_loaded()
+            .map(|snapshot| snapshot.last_refresh_at.as_str())
+            .unwrap_or("-");
+
+        ui.horizontal(|ui| {
+            ui.monospace("Status: MOCK");
+            ui.separator();
+            ui.monospace("API: DISCONNECTED");
+            ui.separator();
+            ui.monospace(format!("Last refresh: {last_refresh}"));
+            ui.separator();
+            ui.monospace(format!("{running_jobs} jobs running"));
+            ui.separator();
+            let history_label = if self.command_history.is_empty() {
+                "cmd hist 0".to_owned()
+            } else {
+                format!("cmd hist {}", self.command_history.len())
+            };
+            ui.monospace(history_label);
+            ui.separator();
+            ui.label(egui::RichText::new(&self.command_feedback).weak());
+        });
+    }
+
+    fn right_inspector(&mut self, ui: &mut egui::Ui) {
+        let mut pending_page = None;
+        let mut pending_plot = None;
+        let mut pending_clear_row_overrides = None;
+
+        ui.vertical(|ui| {
+            ui.label(egui::RichText::new("INSPECTOR").weak());
+            ui.separator();
+
+            let Some(snapshot) = self.snapshot.as_loaded_mut() else {
+                ui.label("No data loaded.");
+                return;
+            };
+
+            ui.monospace(format!("Page: {}", self.page.label()));
+            ui.monospace(format!("Workspace: {}", snapshot.workspace.name));
+            ui.separator();
+
+            match self.page {
+                Page::Portfolio => {
+                    if let Some(position) = self
+                        .portfolio
+                        .table
+                        .selected_index()
+                        .and_then(|index| snapshot.positions.get(index))
+                    {
+                        let row_override_count = self
+                            .portfolio
+                            .overrides
+                            .iter()
+                            .filter(|position_override| {
+                                position_override.listing_id == position.listing_id
+                            })
+                            .count();
+                        ui.label(egui::RichText::new("Position").strong());
+                        ui.monospace(format!("{} | {}", position.ticker, position.isin));
+                        ui.monospace(format!("Units: {:.4}", position.units));
+                        ui.monospace(format!(
+                            "Price: {}",
+                            crate::format::fmt_money(&position.listing_currency, position.price)
+                        ));
+                        ui.monospace(format!(
+                            "Value: {}",
+                            crate::format::fmt_money(
+                                &snapshot.portfolio_summary.base_currency,
+                                position.market_value,
+                            )
+                        ));
+                        ui.monospace(format!(
+                            "Weight: {}",
+                            crate::format::fmt_percent(position.portfolio_weight_pct)
+                        ));
+                        ui.monospace(format!(
+                            "Income: {}",
+                            crate::format::fmt_money(
+                                &snapshot.portfolio_summary.base_currency,
+                                position.projected_income,
+                            )
+                        ));
+                        ui.monospace(format!(
+                            "{} | {}",
+                            position.freshness.as_str(),
+                            crate::format::fmt_source(&position.source)
+                        ));
+                        ui.monospace(if row_override_count == 0 {
+                            "Overrides: -".to_owned()
+                        } else {
+                            format!("MANUAL {row_override_count}")
+                        });
+                        let trace = crate::compute::explain::market_value_trace(
+                            position,
+                            &snapshot.portfolio_summary.base_currency,
+                            row_override_count,
+                        );
+                        ui.monospace("Market Value = Units x Price");
+                        ui.monospace(format!(
+                            "{} x {} -> {} | {}",
+                            trace
+                                .dependencies
+                                .first()
+                                .map(|dependency| dependency.value_used.as_str())
+                                .unwrap_or("-"),
+                            trace
+                                .dependencies
+                                .get(1)
+                                .map(|dependency| dependency.value_used.as_str())
+                                .unwrap_or("-"),
+                            crate::format::fmt_money(&trace.unit, trace.value),
+                            if row_override_count > 0 {
+                                "DERIVED"
+                            } else {
+                                "SEED"
+                            }
+                        ));
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Explain Value").clicked() {
+                                pending_page = Some(Page::Analytics);
+                            }
+                            if ui.button("Plot Price").clicked() {
+                                pending_plot = Some(PlotRequest::new(
+                                    AnalysisSubject::FundListing {
+                                        fund_id: position.fund_id.clone(),
+                                        listing_id: position.listing_id.clone(),
+                                    },
+                                    TimeSeriesKind::Price,
+                                    format!("{} Price", position.ticker),
+                                ));
+                            }
+                            if ui.button("Plot Value").clicked() {
+                                pending_plot = Some(PlotRequest::new(
+                                    AnalysisSubject::FundListing {
+                                        fund_id: position.fund_id.clone(),
+                                        listing_id: position.listing_id.clone(),
+                                    },
+                                    TimeSeriesKind::MarketValue,
+                                    format!("{} Market value", position.ticker),
+                                ));
+                            }
+                            if ui
+                                .add_enabled(
+                                    row_override_count > 0,
+                                    egui::Button::new("Clear Row Overrides"),
+                                )
+                                .clicked()
+                            {
+                                pending_clear_row_overrides = Some(position.listing_id.clone());
+                            }
+                        });
+                        ui.separator();
+                    }
+                }
+                Page::Dividends => {
+                    if let Some(distribution) = self
+                        .dividends
+                        .selected_row
+                        .and_then(|index| snapshot.distributions.get(index))
+                    {
+                        ui.label(egui::RichText::new("Distribution").strong());
+                        ui.monospace(format!(
+                            "{} | {}",
+                            distribution.ticker, distribution.ex_date
+                        ));
+                        ui.monospace(format!(
+                            "Amount: {}",
+                            crate::format::fmt_money(&distribution.currency, distribution.amount)
+                        ));
+                        ui.monospace(format!("Payment: {}", distribution.payment_date));
+                        ui.monospace(format!(
+                            "{} | {}",
+                            crate::format::fmt_status(&distribution.status),
+                            crate::format::fmt_source(&distribution.source)
+                        ));
+                        ui.separator();
+                    }
+                }
+                Page::Holdings => {
+                    if let Some(holding) = self
+                        .holdings
+                        .table
+                        .selected_index()
+                        .and_then(|index| snapshot.holdings.get(index))
+                    {
+                        ui.label(egui::RichText::new("Holding").strong());
+                        ui.monospace(format!("{} | {}", holding.ticker, holding.company));
+                        ui.monospace(format!("Country: {}", holding.country));
+                        ui.monospace(format!("Sector: {}", holding.sector));
+                        ui.monospace(format!(
+                            "Weight: {}",
+                            crate::format::fmt_percent(holding.weight_pct)
+                        ));
+                        ui.monospace(format!("Source ETF: {}", holding.source_etf));
+                        ui.monospace(format!(
+                            "{} | {}",
+                            holding.as_of_date,
+                            crate::format::fmt_source(&holding.source)
+                        ));
+                        ui.separator();
+                    }
+                }
+                Page::Documents => {
+                    if let Some(document) = self
+                        .documents
+                        .table
+                        .selected_index()
+                        .and_then(|index| snapshot.documents.get(index))
+                    {
+                        ui.label(egui::RichText::new("Document").strong());
+                        ui.monospace(format!("{} | {}", document.ticker, document.document_type));
+                        ui.monospace(format!("Date: {}", document.latest_date));
+                        ui.monospace(format!(
+                            "{} | {}",
+                            crate::format::fmt_status(&document.status),
+                            crate::format::fmt_source(&document.source)
+                        ));
+                        ui.monospace(format!("Hash: {}", document.content_hash_change));
+                        ui.monospace(format!("Checked: {}", document.last_checked));
+                        ui.monospace("Mock diff: metadata-only comparison");
+                        if ui.button("Open Diffs").clicked() {
+                            pending_page = Some(Page::Diffs);
+                        }
+                        ui.separator();
+                    }
+                }
+                Page::Jobs => {
+                    if let Some(run) = self
+                        .jobs
+                        .runs_table
+                        .selected_index()
+                        .and_then(|index| snapshot.job_runs.get(index))
+                    {
+                        ui.label(egui::RichText::new("Job run").strong());
+                        ui.monospace(format!("{} | {}", run.job_type, run.status.as_str()));
+                        ui.monospace(crate::format::fmt_source(&run.source));
+                        ui.monospace(format!("Started: {}", run.started));
+                        ui.monospace(format!(
+                            "Finished: {}",
+                            run.finished.as_deref().unwrap_or("-")
+                        ));
+                        ui.monospace(format!(
+                            "Inserted {} | Updated {} | Failed {}",
+                            run.inserted, run.updated, run.failed
+                        ));
+                        ui.label(&run.message);
+                        ui.separator();
+                    } else if let Some(job) = self
+                        .jobs
+                        .scheduled_table
+                        .selected_index()
+                        .and_then(|index| snapshot.scheduled_jobs.get(index))
+                    {
+                        ui.label(egui::RichText::new("Scheduled job").strong());
+                        ui.monospace(format!("{} | {}", job.name, job.job_type));
+                        ui.monospace(crate::format::fmt_source(&job.source));
+                        ui.monospace(format!("Cron: {}", job.cron_schedule));
+                        ui.monospace(format!("Last: {}", job.last_run));
+                        ui.monospace(format!("Next: {}", job.next_run));
+                        ui.monospace(format!("Active: {}", crate::pages::bool_text(job.active)));
+                        ui.separator();
+                    }
+                }
+                Page::Alerts => {
+                    if let Some(alert) = self
+                        .alerts
+                        .table
+                        .selected_index()
+                        .and_then(|index| snapshot.alerts.get_mut(index))
+                    {
+                        ui.label(egui::RichText::new("Alert").strong());
+                        ui.monospace(format!("{} | {}", alert.severity.as_str(), alert.category));
+                        ui.label(&alert.title);
+                        ui.label(&alert.message);
+                        ui.monospace(format!(
+                            "{} | {}",
+                            alert.status,
+                            crate::format::fmt_source(&alert.source)
+                        ));
+                        ui.monospace(format!(
+                            "Related: {}",
+                            alert.fund_ticker.as_deref().unwrap_or("-")
+                        ));
+                        ui.checkbox(&mut alert.read, "Read");
+                        ui.checkbox(&mut alert.dismissed, "Dismissed");
+                        ui.separator();
+                    }
+                }
+                Page::Charts => {
+                    if let Some(request) = self.charts.active_plot.as_ref() {
+                        let chart_subject = request.subject.clone();
+                        let chart_subject_label =
+                            charts_page::subject_label(snapshot, &chart_subject);
+                        let chart_series_kind = request.series_kind;
+                        let chart_range = request.options.range;
+                        let chart_overlay_count =
+                            request.comparison_subjects.len() + request.overlay_series_kinds.len();
+                        ui.label(egui::RichText::new("Chart").strong());
+                        ui.monospace(format!(
+                            "{} | {}",
+                            chart_subject_label,
+                            chart_series_kind.as_str()
+                        ));
+                        ui.monospace(format!("Range: {}", chart_range.as_str()));
+                        ui.monospace(format!("Overlays: {chart_overlay_count}"));
+                        ui.monospace(format!("Recent: {}", self.charts.recent_plots.len()));
+                        if let Some(series) = crate::timeseries::find_series(
+                            &snapshot.time_series,
+                            &chart_subject,
+                            chart_series_kind,
+                        ) {
+                            ui.monospace(format!("Points: {}", series.points.len()));
+                            ui.monospace(format!(
+                                "{} | {}",
+                                series.status,
+                                crate::format::fmt_source(&series.source)
+                            ));
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Open Subject").clicked() {
+                                pending_page = Some(page_for_subject(&chart_subject));
+                            }
+                            if ui.button("Clear Overlays").clicked() {
+                                self.charts.clear_overlays();
+                            }
+                        });
+                        ui.separator();
+                    }
+                }
+                Page::Etfs
+                | Page::FundDetail
+                | Page::Hierarchy
+                | Page::AddInstrument
+                | Page::Exposure
+                | Page::Analytics
+                | Page::Curves
+                | Page::Compare
+                | Page::Diffs
+                | Page::Settings => {}
+            }
+
+            let Some(fund) = snapshot.selected_fund() else {
+                ui.label("Selected instrument: -");
+                ui.label("Select a row or use command search.");
+                return;
+            };
+
+            ui.label(egui::RichText::new("Instrument").strong());
+            if let Some(listing) = snapshot.selected_listing() {
+                ui.strong(&listing.ticker);
+                ui.label(&fund.name);
+                ui.monospace(&fund.isin);
+                ui.separator();
+                ui.monospace(format!("{} {}", listing.exchange, listing.currency));
+                ui.monospace(format!(
+                    "Price: {}",
+                    crate::format::fmt_money(&listing.currency, listing.last_price)
+                ));
+                ui.monospace(format!(
+                    "Status: {}",
+                    crate::format::fmt_status(&listing.status)
+                ));
+                ui.monospace(crate::format::fmt_source(&listing.source));
+            } else {
+                ui.strong("-");
+                ui.label(&fund.name);
+                ui.monospace(&fund.isin);
+                ui.monospace(format!("Base ccy: {}", fund.base_currency));
+            }
+            ui.monospace(format!("Provider: {}", fund.provider));
+            ui.monospace(format!(
+                "Fund status: {}",
+                crate::format::fmt_status(&fund.status)
+            ));
+            ui.monospace(format!("Last refresh: {}", fund.last_refreshed));
+            ui.monospace(crate::format::fmt_source(&fund.source));
+
+            if let Some(position) = snapshot
+                .positions
+                .iter()
+                .find(|position| position.fund_id == fund.id)
+            {
+                ui.separator();
+                ui.monospace(format!(
+                    "Value: {}",
+                    crate::format::fmt_money(
+                        &snapshot.portfolio_summary.base_currency,
+                        position.market_value,
+                    )
+                ));
+                ui.monospace(format!(
+                    "Weight: {}",
+                    crate::format::fmt_percent(position.portfolio_weight_pct)
+                ));
+                ui.monospace(format!("Freshness: {}", position.freshness.as_str()));
+            }
+
+            let document_count = snapshot
+                .documents
+                .iter()
+                .filter(|document| document.fund_id == fund.id)
+                .count();
+            let alert_count = snapshot
+                .alerts
+                .iter()
+                .filter(|alert| {
+                    fund.listings.iter().any(|listing| {
+                        alert.fund_ticker.as_deref() == Some(listing.ticker.as_str())
+                    })
+                })
+                .count();
+            ui.separator();
+            ui.monospace(format!("Docs: {document_count}"));
+            ui.monospace(format!("Alerts: {alert_count}"));
+
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Open Detail").clicked() {
+                    pending_page = Some(Page::FundDetail);
+                }
+                if let Some(listing) = snapshot.selected_listing() {
+                    if ui.button("Plot Price").clicked() {
+                        pending_plot = Some(PlotRequest::new(
+                            AnalysisSubject::FundListing {
+                                fund_id: fund.id.clone(),
+                                listing_id: listing.id.clone(),
+                            },
+                            TimeSeriesKind::Price,
+                            format!("{} Price", listing.ticker),
+                        ));
+                    }
+                    if ui.button("Plot NAV vs Price").clicked() {
+                        pending_plot = Some(
+                            PlotRequest::new(
+                                AnalysisSubject::FundListing {
+                                    fund_id: fund.id.clone(),
+                                    listing_id: listing.id.clone(),
+                                },
+                                TimeSeriesKind::Nav,
+                                format!("{} NAV", listing.ticker),
+                            )
+                            .with_overlay(TimeSeriesKind::Price),
+                        );
+                    }
+                    if ui.button("Plot Distributions").clicked() {
+                        pending_plot = Some(PlotRequest::new(
+                            AnalysisSubject::FundListing {
+                                fund_id: fund.id.clone(),
+                                listing_id: listing.id.clone(),
+                            },
+                            TimeSeriesKind::Distribution,
+                            format!("{} Distribution", listing.ticker),
+                        ));
+                    }
+                }
+                if ui.button("Compare").clicked() {
+                    pending_page = Some(Page::Compare);
+                }
+                if ui.button("Diff").clicked() {
+                    pending_page = Some(Page::Diffs);
+                }
+                if ui.button("Documents").clicked() {
+                    pending_page = Some(Page::Documents);
+                }
+                if ui.button("Jobs").clicked() {
+                    pending_page = Some(Page::Jobs);
+                }
+                if let Some(listing) = snapshot.selected_listing()
+                    && ui
+                        .add_enabled(
+                            self.portfolio.overrides.iter().any(|position_override| {
+                                position_override.listing_id == listing.id
+                            }),
+                            egui::Button::new("Clear Overrides"),
+                        )
+                        .clicked()
+                {
+                    pending_clear_row_overrides = Some(listing.id.clone());
+                }
+            });
+        });
+
+        if let Some(plot) = pending_plot {
+            self.open_plot(plot);
+        } else if let Some(listing_id) = pending_clear_row_overrides {
+            self.clear_row_overrides(&listing_id);
+        } else if let Some(page) = pending_page {
+            self.page = page;
+            self.command_feedback = CommandOutcome::Navigated(page).feedback();
+        }
+    }
+
+    fn left_navigation(&mut self, ui: &mut egui::Ui) {
+        ui.vertical(|ui| {
+            ui.label(egui::RichText::new("NAV").weak());
+            ui.separator();
+            for page in Page::ALL {
+                ui.selectable_value(&mut self.page, page, page.label());
+            }
+        });
+    }
+
+    fn command_help_window(&mut self, ctx: &egui::Context) {
+        if !self.show_command_help {
+            return;
+        }
+
+        egui::Window::new("Command Help")
+            .open(&mut self.show_command_help)
+            .resizable(false)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                ui.label(COMMAND_SUGGESTIONS);
+                ui.separator();
+                ui.label(egui::RichText::new("Command examples").strong());
+                egui::Grid::new("command_help_grid")
+                    .num_columns(2)
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for (command, meaning) in [
+                            ("Ctrl/Cmd+K", "focus command/search"),
+                            ("Up / Down", "recall command history"),
+                            ("VUSA", "select ticker and open detail"),
+                            ("select JEPG", "select instrument by ticker"),
+                            ("goto jobs", "open a page"),
+                            ("plot portfolio", "chart portfolio value"),
+                            ("plot VUSA", "chart selected listing price"),
+                            ("plot nav vs price VUSA", "chart NAV with price overlay"),
+                            ("plot VUSA vs ISF", "open Charts with comparison overlay"),
+                            ("overlay ISF", "add a comparison to the active chart"),
+                            ("clear overlays", "remove chart overlays"),
+                            ("compare VUSA ISF", "open Compare page"),
+                            ("diff VUSA holdings", "open mock diff topic"),
+                            ("show overrides", "open Analytics override list"),
+                            ("clear override(s)", "clear selected row or all overrides"),
+                            ("diagnostics", "open Analytics diagnostics"),
+                            ("back / forward / home", "navigate stack"),
+                            ("refresh", "reload mock snapshot"),
+                            ("legend", "open data status legend"),
+                            (
+                                "toggle inspector/nav/context/status",
+                                "show or hide shell panels",
+                            ),
+                            ("run daily_price_ingestion", "queue local mock job feedback"),
+                        ] {
+                            ui.monospace(command);
+                            ui.label(meaning);
+                            ui.end_row();
+                        }
+                    });
+                ui.separator();
+                ui.label("Overrides are local GUI state. Refresh replays them into effective data; clear commands explicitly remove them.");
+            });
+    }
+
+    fn status_legend_window(&mut self, ctx: &egui::Context) {
+        if !self.show_status_legend {
+            return;
+        }
+
+        egui::Window::new("Data Status Legend")
+            .open(&mut self.show_status_legend)
+            .resizable(false)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                egui::Grid::new("status_legend_grid")
+                    .num_columns(2)
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for (tag, meaning) in status_legend_entries() {
+                            ui.monospace(tag);
+                            ui.label(meaning);
+                            ui.end_row();
+                        }
+                    });
+            });
+    }
+
+    fn central_content(&mut self, ui: &mut egui::Ui) {
+        let mut action = None;
+        match &mut self.snapshot {
+            LoadState::Idle => {
+                ui.label("Idle");
+            }
+            LoadState::Loading => {
+                ui.label("Loading...");
+            }
+            LoadState::Error(message) => {
+                ui.colored_label(egui::Color32::RED, message);
+            }
+            LoadState::Loaded(snapshot) => {
+                action = Self::render_loaded_page(
+                    ui,
+                    snapshot,
+                    &self.provider,
+                    &mut self.page,
+                    &mut self.add_instrument,
+                    &mut self.alerts,
+                    &mut self.portfolio,
+                    &mut self.hierarchy,
+                    &mut self.charts,
+                    &mut self.etfs,
+                    &mut self.dividends,
+                    &mut self.documents,
+                    &mut self.fund_detail,
+                    &mut self.holdings,
+                    &mut self.jobs,
+                    &mut self.curves,
+                    &mut self.compare,
+                    &mut self.settings,
+                    &mut self.layout,
+                    &mut self.selected_workspace_id,
+                    &mut self.mock_job_message,
+                );
+            }
+        }
+
+        if let Some(action) = action {
+            self.apply_app_action(action);
+        }
+    }
+
+    fn apply_app_action(&mut self, action: AppAction) {
+        match action {
+            AppAction::Open(entry) => {
+                self.open_navigation_entry(entry);
+            }
+            AppAction::Plot(request) => {
+                self.open_plot(request);
+            }
+            AppAction::Navigate(page) => {
+                self.page = page;
+                self.command_feedback = CommandOutcome::Navigated(page).feedback();
+            }
+            AppAction::ClearRowOverrides(listing_id) => {
+                self.clear_row_overrides(&listing_id);
+            }
+            AppAction::Feedback(message) => {
+                self.command_feedback = message;
+            }
+        }
+    }
+
+    fn open_navigation_entry(&mut self, entry: NavigationEntry) {
+        if let Some(snapshot) = self.snapshot.as_loaded_mut() {
+            apply_subject_selection(snapshot, &entry.subject);
+        }
+        self.page = entry.page;
+        self.command_feedback = format!("CMD: opened {}", entry.label);
+        self.navigation.open(entry);
+    }
+
+    fn open_plot(&mut self, request: PlotRequest) {
+        let label = request.label.clone();
+        let breadcrumbs = {
+            let mut labels = self.navigation.current().breadcrumbs.clone();
+            if labels.last().is_none_or(|last| last != "Charts") {
+                labels.push("Charts".to_owned());
+            }
+            labels
+        };
+        let entry = NavigationEntry::new(request.subject.clone(), label.clone(), Page::Charts)
+            .with_breadcrumbs(breadcrumbs);
+        if let Some(snapshot) = self.snapshot.as_loaded_mut() {
+            apply_subject_selection(snapshot, &request.subject);
+        }
+        self.charts.set_plot(request);
+        self.page = Page::Charts;
+        self.navigation.open(entry);
+        self.command_feedback = CommandOutcome::Plot(label).feedback();
+    }
+
+    fn go_back(&mut self) -> CommandOutcome {
+        match self.navigation.go_back().cloned() {
+            Some(entry) => {
+                if let Some(snapshot) = self.snapshot.as_loaded_mut() {
+                    apply_subject_selection(snapshot, &entry.subject);
+                }
+                self.page = entry.page;
+                CommandOutcome::Navigated(entry.page)
+            }
+            None => CommandOutcome::Error("no back history".to_owned()),
+        }
+    }
+
+    fn go_forward(&mut self) -> CommandOutcome {
+        match self.navigation.go_forward().cloned() {
+            Some(entry) => {
+                if let Some(snapshot) = self.snapshot.as_loaded_mut() {
+                    apply_subject_selection(snapshot, &entry.subject);
+                }
+                self.page = entry.page;
+                CommandOutcome::Navigated(entry.page)
+            }
+            None => CommandOutcome::Error("no forward history".to_owned()),
+        }
+    }
+
+    fn go_home(&mut self) -> CommandOutcome {
+        let entry = self.navigation.go_home().clone();
+        if let Some(snapshot) = self.snapshot.as_loaded_mut() {
+            apply_subject_selection(snapshot, &entry.subject);
+        }
+        self.page = entry.page;
+        CommandOutcome::Navigated(entry.page)
+    }
+
+    fn clear_row_overrides(&mut self, listing_id: &str) {
+        self.portfolio
+            .overrides
+            .retain(|position_override| position_override.listing_id != listing_id);
+        let provider = self.provider.clone();
+        let overrides = self.portfolio.overrides.clone();
+
+        let Some(snapshot) = self.snapshot.as_loaded_mut() else {
+            self.command_feedback = "CMD: no data loaded".to_owned();
+            return;
+        };
+
+        snapshot.positions = provider.load_positions(&snapshot.workspace.id);
+        snapshot.portfolio_summary = provider.load_portfolio_summary(&snapshot.workspace.id);
+
+        if !overrides.is_empty() {
+            match apply_position_overrides(
+                &mut snapshot.positions,
+                &snapshot.portfolio_summary.base_currency,
+                &overrides,
+            ) {
+                Ok(summary) => {
+                    snapshot.portfolio_summary = summary;
+                }
+                Err(err) => {
+                    self.command_feedback =
+                        format!("CMD: clear loaded, override replay failed: {err}");
+                    return;
+                }
+            }
+        }
+
+        snapshot.portfolio_tree = build_investable_tree(
+            &snapshot.workspace,
+            &snapshot.portfolio_summary,
+            &snapshot.positions,
+            &snapshot.funds,
+            &snapshot.holdings,
+        );
+        self.portfolio.edit_error = None;
+        self.command_feedback = "CMD: cleared row overrides".to_owned();
+    }
+
+    fn clear_all_overrides(&mut self) -> CommandOutcome {
+        self.portfolio.overrides.clear();
+        let provider = self.provider.clone();
+
+        let Some(snapshot) = self.snapshot.as_loaded_mut() else {
+            return CommandOutcome::Error("no data loaded".to_owned());
+        };
+
+        snapshot.positions = provider.load_positions(&snapshot.workspace.id);
+        snapshot.portfolio_summary = provider.load_portfolio_summary(&snapshot.workspace.id);
+        snapshot.portfolio_tree = build_investable_tree(
+            &snapshot.workspace,
+            &snapshot.portfolio_summary,
+            &snapshot.positions,
+            &snapshot.funds,
+            &snapshot.holdings,
+        );
+        self.portfolio.edit_error = None;
+        CommandOutcome::Cleared
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_loaded_page(
+        ui: &mut egui::Ui,
+        snapshot: &mut DashboardSnapshot,
+        provider: &MockDataProvider,
+        page: &mut Page,
+        add_instrument_state: &mut AddInstrumentState,
+        alerts_state: &mut AlertsState,
+        portfolio_state: &mut PortfolioState,
+        hierarchy_state: &mut HierarchyState,
+        charts_state: &mut ChartPanelState,
+        etfs_state: &mut EtfsState,
+        dividends_state: &mut DividendsState,
+        documents_state: &mut DocumentsState,
+        fund_detail_state: &mut FundDetailState,
+        holdings_state: &mut HoldingsState,
+        jobs_state: &mut JobsState,
+        curves_state: &mut CurvesState,
+        compare_state: &mut CompareState,
+        settings_state: &mut SettingsState,
+        layout_state: &mut LayoutState,
+        selected_workspace_id: &mut String,
+        mock_job_message: &mut Option<String>,
+    ) -> Option<AppAction> {
+        match *page {
+            Page::Portfolio => {
+                if let Some(action) = portfolio::render(
+                    ui,
+                    &snapshot.workspace,
+                    &mut snapshot.portfolio_summary,
+                    &mut snapshot.positions,
+                    &mut snapshot.selected,
+                    portfolio_state,
+                ) {
+                    return Some(match action {
+                        portfolio::PortfolioAction::OpenPosition {
+                            subject,
+                            label,
+                            breadcrumbs,
+                        } => AppAction::Open(
+                            NavigationEntry::new(subject, label, Page::FundDetail)
+                                .with_breadcrumbs(breadcrumbs),
+                        ),
+                        portfolio::PortfolioAction::Plot(request) => AppAction::Plot(request),
+                        portfolio::PortfolioAction::ClearRowOverrides { listing_id } => {
+                            AppAction::ClearRowOverrides(listing_id)
+                        }
+                        portfolio::PortfolioAction::Feedback(message) => {
+                            AppAction::Feedback(message)
+                        }
+                    });
+                }
+            }
+            Page::Etfs => {
+                if etfs::render(ui, &snapshot.funds, &mut snapshot.selected, etfs_state)
+                    && let Some(entry) = selected_navigation_entry(snapshot, Page::FundDetail)
+                {
+                    return Some(AppAction::Open(entry));
+                }
+            }
+            Page::Hierarchy => {
+                if let Some(action) = hierarchy_page::render(
+                    ui,
+                    &snapshot.portfolio_tree,
+                    &snapshot.portfolio_summary.base_currency,
+                    hierarchy_state,
+                ) {
+                    return Some(match action {
+                        hierarchy_page::HierarchyAction::Open {
+                            subject,
+                            label,
+                            page,
+                            breadcrumbs,
+                        } => AppAction::Open(
+                            NavigationEntry::new(subject, label, page)
+                                .with_breadcrumbs(breadcrumbs),
+                        ),
+                        hierarchy_page::HierarchyAction::Plot(request) => AppAction::Plot(request),
+                    });
+                }
+            }
+            Page::FundDetail => {
+                if let Some(action) = fund_detail::render(ui, snapshot, fund_detail_state) {
+                    return Some(match action {
+                        fund_detail::FundDetailAction::Plot(request) => AppAction::Plot(request),
+                    });
+                }
+            }
+            Page::Charts => {
+                if let Some(action) = charts_page::render(ui, charts_state, snapshot) {
+                    return Some(match action {
+                        charts_page::ChartPageAction::OpenSubject { subject, label } => {
+                            let page = page_for_subject(&subject);
+                            AppAction::Open(
+                                NavigationEntry::new(subject, label.clone(), page)
+                                    .with_breadcrumbs(vec![snapshot.workspace.name.clone(), label]),
+                            )
+                        }
+                        charts_page::ChartPageAction::Feedback(message) => {
+                            AppAction::Feedback(message)
+                        }
+                    });
+                }
+            }
+            Page::AddInstrument => {
+                if add_instrument::render(
+                    ui,
+                    add_instrument_state,
+                    provider,
+                    &mut snapshot.selected,
+                ) && let Some(entry) = selected_navigation_entry(snapshot, Page::FundDetail)
+                {
+                    return Some(AppAction::Open(entry));
+                }
+            }
+            Page::Dividends => {
+                dividends::render(
+                    ui,
+                    &snapshot.distributions,
+                    &snapshot.portfolio_summary,
+                    &snapshot.funds,
+                    &mut snapshot.selected,
+                    dividends_state,
+                );
+            }
+            Page::Holdings => {
+                if holdings::render(
+                    ui,
+                    &snapshot.holdings,
+                    &snapshot.funds,
+                    &mut snapshot.selected,
+                    holdings_state,
+                ) && let Some(entry) = selected_navigation_entry(snapshot, Page::FundDetail)
+                {
+                    return Some(AppAction::Open(entry));
+                }
+            }
+            Page::Exposure => {
+                exposure::render(ui, &snapshot.exposures);
+            }
+            Page::Alerts => {
+                alerts::render(
+                    ui,
+                    &mut snapshot.alerts,
+                    &snapshot.funds,
+                    &mut snapshot.selected,
+                    alerts_state,
+                );
+            }
+            Page::Documents => {
+                if documents::render(
+                    ui,
+                    &snapshot.documents,
+                    &snapshot.funds,
+                    &mut snapshot.selected,
+                    documents_state,
+                ) {
+                    return Some(AppAction::Navigate(Page::Diffs));
+                }
+            }
+            Page::Jobs => {
+                jobs::render(
+                    ui,
+                    &snapshot.scheduled_jobs,
+                    &snapshot.job_runs,
+                    mock_job_message,
+                    jobs_state,
+                );
+            }
+            Page::Analytics => {
+                if let Some(action) = analytics::render(ui, snapshot, &portfolio_state.overrides) {
+                    return Some(match action {
+                        analytics::AnalyticsAction::ClearRowOverrides { listing_id } => {
+                            AppAction::ClearRowOverrides(listing_id)
+                        }
+                    });
+                }
+            }
+            Page::Curves => {
+                curves::render(ui, curves_state);
+            }
+            Page::Compare => {
+                if let Some(action) =
+                    compare::render(ui, compare_state, &snapshot.funds, &snapshot.holdings)
+                {
+                    return Some(match action {
+                        compare::CompareAction::PlotComparison(request) => AppAction::Plot(request),
+                    });
+                }
+            }
+            Page::Diffs => {
+                diffs::render(ui);
+            }
+            Page::Settings => {
+                settings::render(
+                    ui,
+                    settings_state,
+                    layout_state,
+                    &snapshot.workspaces,
+                    selected_workspace_id,
+                );
+            }
+        }
+        None
+    }
+
+    fn execute_command(&mut self) {
+        let input = self.command_input.trim().to_owned();
+        self.command_history.push(&input);
+        self.show_command_help = false;
+
+        let action = self
+            .snapshot
+            .as_loaded()
+            .map(|snapshot| match_command(&input, &snapshot.funds))
+            .unwrap_or_else(|| match_command(&input, &[]));
+
+        let outcome = self.apply_command_action(action);
+        if matches!(outcome, CommandOutcome::NoMatch(_)) {
+            self.show_command_help = true;
+        }
+        self.command_feedback = outcome.feedback();
+    }
+
+    fn apply_command_action(&mut self, action: CommandAction) -> CommandOutcome {
+        match action {
+            CommandAction::Navigate(page) => {
+                self.page = page;
+                CommandOutcome::Navigated(page)
+            }
+            CommandAction::SelectInstrument {
+                fund_id,
+                listing_id,
+            } => {
+                let (ticker, entry) = {
+                    let Some(snapshot) = self.snapshot.as_loaded_mut() else {
+                        return CommandOutcome::Error("no data loaded".to_owned());
+                    };
+                    let ticker = selection_label(snapshot, &fund_id, listing_id.as_deref());
+                    select_in_snapshot(snapshot, fund_id.clone(), listing_id.clone());
+                    let entry = selected_navigation_entry(snapshot, Page::FundDetail);
+                    (ticker, entry)
+                };
+                if let Some(entry) = entry {
+                    self.open_navigation_entry(entry);
+                } else {
+                    self.page = Page::FundDetail;
+                }
+                CommandOutcome::SelectedInstrument {
+                    ticker,
+                    fund_id,
+                    listing_id,
+                }
+            }
+            CommandAction::Compare {
+                left_fund_id,
+                right_fund_id,
+            } => {
+                let (left, right, entry) = {
+                    let Some(snapshot) = self.snapshot.as_loaded_mut() else {
+                        return CommandOutcome::Error("no data loaded".to_owned());
+                    };
+                    let left = selection_label(snapshot, &left_fund_id, None);
+                    let right = selection_label(snapshot, &right_fund_id, None);
+                    select_in_snapshot(snapshot, left_fund_id.clone(), None);
+                    let entry = NavigationEntry::new(
+                        AnalysisSubject::Fund(left_fund_id.clone()),
+                        format!("Compare {left} {right}"),
+                        Page::Compare,
+                    )
+                    .with_breadcrumbs(vec![
+                        snapshot.workspace.name.clone(),
+                        format!("Compare {left} {right}"),
+                    ]);
+                    (left, right, entry)
+                };
+                self.compare.left_fund_id = left_fund_id.clone();
+                self.compare.right_fund_id = right_fund_id;
+                self.page = Page::Compare;
+                self.navigation.open(entry);
+                CommandOutcome::Compare { left, right }
+            }
+            CommandAction::Diff {
+                fund_id,
+                listing_id,
+                topic,
+            } => {
+                if let Some(fund_id) = fund_id
+                    && let Some(snapshot) = self.snapshot.as_loaded_mut()
+                {
+                    select_in_snapshot(snapshot, fund_id, listing_id);
+                }
+                self.page = Page::Diffs;
+                CommandOutcome::Diff(if topic.is_empty() {
+                    "instrument".to_owned()
+                } else {
+                    topic
+                })
+            }
+            CommandAction::PlotSubject {
+                subject,
+                series_kind,
+                overlay_series_kinds,
+                comparison_subjects,
+                label,
+            } => {
+                let mut request = PlotRequest::new(subject, series_kind, label.clone());
+                for overlay in overlay_series_kinds {
+                    request = request.with_overlay(overlay);
+                }
+                for comparison in comparison_subjects {
+                    request = request.with_comparison(comparison);
+                }
+                self.open_plot(request);
+                CommandOutcome::Plot(label)
+            }
+            CommandAction::OverlaySubject {
+                subject,
+                series_kind,
+                label,
+            } => {
+                if self.charts.active_plot.is_none() {
+                    self.open_plot(PlotRequest::new(subject, series_kind, label.clone()));
+                    return CommandOutcome::Plot(label);
+                }
+                self.charts.add_comparison_subject(subject);
+                self.page = Page::Charts;
+                CommandOutcome::Plot(format!("overlay {label}"))
+            }
+            CommandAction::PlotSelected {
+                series_kind,
+                overlay_series_kinds,
+            } => {
+                let Some(snapshot) = self.snapshot.as_loaded() else {
+                    return CommandOutcome::Error("no data loaded".to_owned());
+                };
+                let label = selected_plot_label(snapshot, series_kind);
+                let Some(mut request) = crate::charts::plot_request_from_selected(
+                    &snapshot.selected,
+                    series_kind,
+                    label,
+                ) else {
+                    return CommandOutcome::Error("no selected instrument".to_owned());
+                };
+                for overlay in overlay_series_kinds {
+                    request = request.with_overlay(overlay);
+                }
+                let feedback_label = request.label.clone();
+                self.open_plot(request);
+                CommandOutcome::Plot(feedback_label)
+            }
+            CommandAction::PlotPortfolio { series_kind } => {
+                let Some(snapshot) = self.snapshot.as_loaded() else {
+                    return CommandOutcome::Error("no data loaded".to_owned());
+                };
+                let request = PlotRequest::new(
+                    AnalysisSubject::WorkspacePortfolio(snapshot.workspace.id.clone()),
+                    series_kind,
+                    format!("{} {}", snapshot.workspace.name, series_kind.as_str()),
+                );
+                let label = request.label.clone();
+                self.open_plot(request);
+                CommandOutcome::Plot(label)
+            }
+            CommandAction::RunJob(job_name) => {
+                self.page = Page::Jobs;
+                let message = format!("QUEUED mock job {job_name}");
+                self.mock_job_message = Some(message);
+                CommandOutcome::RunJob(job_name)
+            }
+            CommandAction::AddInstrument(symbol) => {
+                self.add_instrument.symbol = symbol.clone();
+                self.add_instrument.result = None;
+                self.page = Page::AddInstrument;
+                CommandOutcome::AddInstrument(symbol)
+            }
+            CommandAction::ShowHelp => {
+                self.show_command_help = true;
+                CommandOutcome::Help
+            }
+            CommandAction::ShowLegend => {
+                self.show_status_legend = true;
+                CommandOutcome::Legend
+            }
+            CommandAction::ShowOverrides => {
+                self.page = Page::Analytics;
+                CommandOutcome::Navigated(Page::Analytics)
+            }
+            CommandAction::ClearOverrides => self.clear_all_overrides(),
+            CommandAction::ClearSelectedOverrides => {
+                let listing_id = self
+                    .snapshot
+                    .as_loaded()
+                    .and_then(|snapshot| snapshot.selected.listing_id.clone());
+                if let Some(listing_id) = listing_id {
+                    self.clear_row_overrides(&listing_id);
+                    CommandOutcome::Cleared
+                } else {
+                    CommandOutcome::Error("no selected row override".to_owned())
+                }
+            }
+            CommandAction::ClearOverlays => {
+                if self.charts.clear_overlays() {
+                    self.page = Page::Charts;
+                    CommandOutcome::Cleared
+                } else {
+                    CommandOutcome::Error("no overlays to clear".to_owned())
+                }
+            }
+            CommandAction::Diagnostics => {
+                self.page = Page::Analytics;
+                CommandOutcome::Navigated(Page::Analytics)
+            }
+            CommandAction::Clear => {
+                self.command_input.clear();
+                self.show_command_help = false;
+                self.show_status_legend = false;
+                CommandOutcome::Cleared
+            }
+            CommandAction::Refresh => {
+                self.refresh_data();
+                CommandOutcome::Refreshed
+            }
+            CommandAction::Back => self.go_back(),
+            CommandAction::Forward => self.go_forward(),
+            CommandAction::Home => self.go_home(),
+            CommandAction::Drilldown => {
+                let Some(snapshot) = self.snapshot.as_loaded() else {
+                    return CommandOutcome::Error("no data loaded".to_owned());
+                };
+                let Some(entry) = selected_navigation_entry(snapshot, Page::FundDetail) else {
+                    return CommandOutcome::Error("no selected instrument".to_owned());
+                };
+                self.open_navigation_entry(entry);
+                CommandOutcome::Navigated(Page::FundDetail)
+            }
+            CommandAction::ToggleInspector => {
+                self.layout.show_inspector = !self.layout.show_inspector;
+                CommandOutcome::Toggled("inspector", self.layout.show_inspector)
+            }
+            CommandAction::ToggleNav => {
+                self.layout.show_left_navigation = !self.layout.show_left_navigation;
+                CommandOutcome::Toggled("left navigation", self.layout.show_left_navigation)
+            }
+            CommandAction::ToggleContext => {
+                self.layout.show_context_strip = !self.layout.show_context_strip;
+                CommandOutcome::Toggled("context strip", self.layout.show_context_strip)
+            }
+            CommandAction::ToggleStatus => {
+                self.layout.show_status_bar = !self.layout.show_status_bar;
+                CommandOutcome::Toggled("status bar", self.layout.show_status_bar)
+            }
+            CommandAction::OpenSelected => {
+                let Some(snapshot) = self.snapshot.as_loaded() else {
+                    return CommandOutcome::Error("no data loaded".to_owned());
+                };
+                if let Some(entry) = selected_navigation_entry(snapshot, Page::FundDetail) {
+                    self.open_navigation_entry(entry);
+                    CommandOutcome::Navigated(Page::FundDetail)
+                } else {
+                    CommandOutcome::Error("no selected instrument".to_owned())
+                }
+            }
+            CommandAction::NoMatch(query) => CommandOutcome::NoMatch(query),
+            CommandAction::Empty => CommandOutcome::Empty,
+        }
+    }
+}
+
+fn select_in_snapshot(
+    snapshot: &mut DashboardSnapshot,
+    fund_id: String,
+    listing_id: Option<String>,
+) {
+    if let Some(listing_id) = listing_id {
+        snapshot.selected.select_listing(fund_id, listing_id);
+    } else {
+        let first_listing_id = snapshot
+            .find_fund_by_id(&fund_id)
+            .and_then(|fund| fund.listings.first())
+            .map(|listing| listing.id.clone());
+        if let Some(listing_id) = first_listing_id {
+            snapshot.selected.select_listing(fund_id, listing_id);
+        } else {
+            snapshot.selected.select_fund(fund_id);
+        }
+    }
+}
+
+fn apply_subject_selection(snapshot: &mut DashboardSnapshot, subject: &AnalysisSubject) {
+    match subject {
+        AnalysisSubject::Fund(fund_id) => {
+            select_in_snapshot(snapshot, fund_id.clone(), None);
+        }
+        AnalysisSubject::FundListing {
+            fund_id,
+            listing_id,
+        } => {
+            select_in_snapshot(snapshot, fund_id.clone(), Some(listing_id.clone()));
+        }
+        AnalysisSubject::WorkspacePortfolio(_)
+        | AnalysisSubject::Holding { .. }
+        | AnalysisSubject::Cash(_)
+        | AnalysisSubject::SyntheticModel(_) => {}
+    }
+}
+
+fn home_navigation_entry(workspace: &Workspace) -> NavigationEntry {
+    NavigationEntry::new(
+        AnalysisSubject::WorkspacePortfolio(workspace.id.clone()),
+        workspace.name.clone(),
+        Page::Portfolio,
+    )
+}
+
+fn page_for_subject(subject: &AnalysisSubject) -> Page {
+    match subject {
+        AnalysisSubject::WorkspacePortfolio(_) => Page::Portfolio,
+        AnalysisSubject::Fund(_)
+        | AnalysisSubject::FundListing { .. }
+        | AnalysisSubject::Holding { .. }
+        | AnalysisSubject::Cash(_)
+        | AnalysisSubject::SyntheticModel(_) => Page::FundDetail,
+    }
+}
+
+fn selected_navigation_entry(snapshot: &DashboardSnapshot, page: Page) -> Option<NavigationEntry> {
+    let fund_id = snapshot.selected.fund_id.clone()?;
+    let listing_id = snapshot.selected.listing_id.clone();
+    let label = selection_label(snapshot, &fund_id, listing_id.as_deref());
+    let subject = match listing_id {
+        Some(listing_id) => AnalysisSubject::FundListing {
+            fund_id,
+            listing_id,
+        },
+        None => AnalysisSubject::Fund(fund_id),
+    };
+
+    Some(
+        NavigationEntry::new(subject, label.clone(), page)
+            .with_breadcrumbs(vec![snapshot.workspace.name.clone(), label]),
+    )
+}
+
+fn selected_plot_label(snapshot: &DashboardSnapshot, series_kind: TimeSeriesKind) -> String {
+    snapshot
+        .selected
+        .fund_id
+        .as_deref()
+        .map(|fund_id| selection_label(snapshot, fund_id, snapshot.selected.listing_id.as_deref()))
+        .map(|label| format!("{label} {}", series_kind.as_str()))
+        .unwrap_or_else(|| format!("Selected {}", series_kind.as_str()))
+}
+
+fn selection_label(
+    snapshot: &DashboardSnapshot,
+    fund_id: &str,
+    listing_id: Option<&str>,
+) -> String {
+    listing_id
+        .and_then(|listing_id| {
+            snapshot
+                .funds
+                .iter()
+                .flat_map(|fund| fund.listings.iter())
+                .find(|listing| listing.id == listing_id)
+                .map(|listing| listing.ticker.clone())
+        })
+        .or_else(|| {
+            snapshot
+                .find_fund_by_id(fund_id)
+                .and_then(|fund| fund.listings.first())
+                .map(|listing| listing.ticker.clone())
+        })
+        .or_else(|| {
+            snapshot
+                .find_fund_by_id(fund_id)
+                .map(|fund| fund.name.clone())
+        })
+        .unwrap_or_else(|| fund_id.to_owned())
+}
+
+fn consume_shortcut(ctx: &egui::Context, key: egui::Key) -> bool {
+    let shortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, key);
+    ctx.input_mut(|input| input.consume_shortcut(&shortcut))
+}
+
+fn status_legend_entries() -> Vec<(&'static str, &'static str)> {
+    vec![
+        ("FRESH", "data is current enough for display"),
+        ("STALE", "data needs refresh"),
+        ("PENDING", "resolver/backfill pending"),
+        ("FAILED", "job/source failed"),
+        ("MOCK", "local mock data"),
+        ("SEED", "seed data loaded at startup"),
+        ("EST", "estimated or computed locally"),
+        ("MANUAL", "manually overridden"),
+        ("CONFLICT", "multiple sources disagree"),
+        ("AMBIG", "ambiguous identifier resolution"),
+        ("MISSING", "expected field missing"),
+        ("QUEUED", "mock job is waiting to run"),
+        ("RUNNING", "job or refresh active"),
+        ("DONE", "job completed"),
+        ("DERIVED", "computed from effective inputs"),
+        ("SRC: seed", "seeded local fixture"),
+        ("SRC: mock", "mock-only local provider"),
+        ("SRC: issuer", "issuer/provider-originated mock field"),
+        ("SRC: stooq", "market price source placeholder"),
+        ("SRC: manual", "local manual override"),
+        ("SRC: derived", "computed locally from effective data"),
+    ]
+}
+
+#[derive(Clone, Debug, Default)]
+struct AppPreferences {
+    selected_workspace_id: Option<String>,
+    show_left_navigation: Option<bool>,
+    show_inspector: Option<bool>,
+    show_context_strip: Option<bool>,
+    show_status_bar: Option<bool>,
+    density: Option<settings::DensityPreference>,
+    theme: Option<settings::ThemePreference>,
+}
+
+impl AppPreferences {
+    fn load(storage: Option<&dyn eframe::Storage>) -> Option<Self> {
+        storage
+            .and_then(|storage| storage.get_string(PREFERENCES_KEY))
+            .map(|encoded| Self::decode(&encoded))
+    }
+
+    fn from_state(
+        selected_workspace_id: &str,
+        layout: &LayoutState,
+        settings: &SettingsState,
+    ) -> Self {
+        Self {
+            selected_workspace_id: Some(selected_workspace_id.to_owned()),
+            show_left_navigation: Some(layout.show_left_navigation),
+            show_inspector: Some(layout.show_inspector),
+            show_context_strip: Some(layout.show_context_strip),
+            show_status_bar: Some(layout.show_status_bar),
+            density: Some(settings.density),
+            theme: Some(settings.theme),
+        }
+    }
+
+    fn apply(&self, settings: &mut SettingsState, layout: &mut LayoutState) {
+        if let Some(show_left_navigation) = self.show_left_navigation {
+            layout.show_left_navigation = show_left_navigation;
+        }
+        if let Some(show_inspector) = self.show_inspector {
+            layout.show_inspector = show_inspector;
+        }
+        if let Some(show_context_strip) = self.show_context_strip {
+            layout.show_context_strip = show_context_strip;
+        }
+        if let Some(show_status_bar) = self.show_status_bar {
+            layout.show_status_bar = show_status_bar;
+        }
+        if let Some(density) = self.density {
+            settings.density = density;
+        }
+        if let Some(theme) = self.theme {
+            settings.theme = theme;
+        }
+    }
+
+    fn encode(&self) -> String {
+        [
+            self.selected_workspace_id
+                .as_ref()
+                .map(|value| format!("workspace={value}")),
+            self.show_left_navigation
+                .map(|value| format!("show_left_navigation={}", encode_bool(value))),
+            self.show_inspector
+                .map(|value| format!("show_inspector={}", encode_bool(value))),
+            self.show_context_strip
+                .map(|value| format!("show_context_strip={}", encode_bool(value))),
+            self.show_status_bar
+                .map(|value| format!("show_status_bar={}", encode_bool(value))),
+            self.density
+                .map(|value| format!("density={}", value.as_str())),
+            self.theme.map(|value| format!("theme={}", value.as_str())),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n")
+    }
+
+    fn decode(encoded: &str) -> Self {
+        let mut preferences = Self::default();
+        for line in encoded.lines() {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            match key {
+                "workspace" if !value.trim().is_empty() => {
+                    preferences.selected_workspace_id = Some(value.trim().to_owned());
+                }
+                "show_left_navigation" => {
+                    preferences.show_left_navigation = decode_bool(value);
+                }
+                "show_inspector" => {
+                    preferences.show_inspector = decode_bool(value);
+                }
+                "show_context_strip" => {
+                    preferences.show_context_strip = decode_bool(value);
+                }
+                "show_status_bar" => {
+                    preferences.show_status_bar = decode_bool(value);
+                }
+                "density" => {
+                    preferences.density = settings::DensityPreference::from_str(value.trim());
+                }
+                "theme" => {
+                    preferences.theme = settings::ThemePreference::from_str(value.trim());
+                }
+                _ => {}
+            }
+        }
+        preferences
+    }
+}
+
+fn encode_bool(value: bool) -> &'static str {
+    if value { "1" } else { "0" }
+}
+
+fn decode_bool(value: &str) -> Option<bool> {
+    match value.trim() {
+        "1" | "true" | "yes" => Some(true),
+        "0" | "false" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+impl eframe::App for MimerApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.poll_refresh_worker();
+        self.handle_shortcuts(ui);
+        let workspace_before = self.selected_workspace_id.clone();
+
+        egui::Panel::top("mimer_menu_bar")
+            .exact_size(24.0)
+            .show_inside(ui, |ui| self.top_menu_bar(ui));
+
+        egui::Panel::top("mimer_top_toolbar")
+            .exact_size(34.0)
+            .show_inside(ui, |ui| self.top_toolbar(ui));
+
+        if self.layout.show_context_strip {
+            egui::Panel::top("mimer_context_strip")
+                .exact_size(24.0)
+                .show_inside(ui, |ui| self.context_strip(ui));
+        }
+
+        if self.layout.show_status_bar {
+            egui::Panel::bottom("mimer_status_bar")
+                .exact_size(24.0)
+                .show_inside(ui, |ui| self.status_bar(ui));
+        }
+
+        if self.layout.show_left_navigation {
+            egui::Panel::left("mimer_left_navigation")
+                .default_size(164.0)
+                .min_size(140.0)
+                .max_size(230.0)
+                .show_inside(ui, |ui| self.left_navigation(ui));
+        }
+
+        if self.layout.show_inspector {
+            egui::Panel::right("mimer_right_inspector")
+                .default_size(260.0)
+                .min_size(210.0)
+                .max_size(360.0)
+                .show_inside(ui, |ui| self.right_inspector(ui));
+        }
+
+        egui::CentralPanel::default().show_inside(ui, |ui| {
+            self.central_content(ui);
+        });
+
+        self.command_help_window(ui.ctx());
+        self.status_legend_window(ui.ctx());
+
+        if workspace_before != self.selected_workspace_id {
+            self.refresh_data();
+        }
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        let preferences =
+            AppPreferences::from_state(&self.selected_workspace_id, &self.layout, &self.settings);
+        storage.set_string(PREFERENCES_KEY, preferences.encode());
+    }
+}
+
+fn load_snapshot(
+    provider: &impl DataProvider,
+    workspace_id: &str,
+    selected: SelectedInstrument,
+    last_refresh_at: String,
+) -> DashboardSnapshot {
+    let workspaces = provider.load_workspaces();
+    let workspace = select_workspace(&workspaces, workspace_id);
+    let portfolio_summary = provider.load_portfolio_summary(&workspace.id);
+    let positions = provider.load_positions(&workspace.id);
+    let funds = provider.load_funds();
+    let distributions = provider.load_distributions();
+    let holdings = provider.load_holdings();
+    let exposures = provider.load_exposure(&workspace.id);
+    let alerts = provider.load_alerts(&workspace.id);
+    let documents = provider.load_documents();
+    let (scheduled_jobs, job_runs) = provider.load_jobs();
+    let portfolio_tree = build_investable_tree(
+        &workspace,
+        &portfolio_summary,
+        &positions,
+        &funds,
+        &holdings,
+    );
+    let time_series = provider.load_time_series(&workspace.id);
+    let data_status = if portfolio_summary.stale_warning_count > 0 {
+        RefreshStatus::Stale
+    } else {
+        RefreshStatus::Fresh
+    };
+
+    DashboardSnapshot {
+        workspace,
+        workspaces,
+        portfolio_summary,
+        positions,
+        funds,
+        distributions,
+        holdings,
+        exposures,
+        alerts,
+        documents,
+        scheduled_jobs,
+        job_runs,
+        portfolio_tree,
+        time_series,
+        selected,
+        last_refresh_at,
+        data_mode: DataMode::Mock,
+        data_status,
+    }
+}
+
+fn select_workspace(workspaces: &[Workspace], workspace_id: &str) -> Workspace {
+    workspaces
+        .iter()
+        .find(|workspace| workspace.id == workspace_id)
+        .cloned()
+        .or_else(|| workspaces.first().cloned())
+        .unwrap_or_else(|| Workspace {
+            id: "workspace-missing".to_owned(),
+            name: "No workspace".to_owned(),
+            base_currency: "GBP".to_owned(),
+        })
+}
+
+fn configure_context(ctx: &egui::Context) {
+    let mut style = (*ctx.global_style()).clone();
+    style.spacing.item_spacing = egui::vec2(6.0, 3.0);
+    style.spacing.button_padding = egui::vec2(5.0, 1.0);
+    style.visuals.striped = true;
+    ctx.set_global_style(style);
+}

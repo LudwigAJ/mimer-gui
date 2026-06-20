@@ -1,0 +1,6 @@
+/target
+/references
+.env
+.DS_Store
+.__pycache__
+

@@ -1,0 +1,33 @@
+mod api;
+mod app;
+mod app_model;
+mod charts;
+mod command;
+mod compute;
+mod domain;
+mod filter;
+mod format;
+mod mock_data;
+mod navigation;
+mod pages;
+mod table_state;
+mod timeseries;
+mod ui_state;
+
+use eframe::egui;
+
+fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Mimer")
+            .with_inner_size([1440.0, 900.0])
+            .with_min_inner_size([980.0, 620.0]),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "Mimer",
+        options,
+        Box::new(|cc| Ok(Box::new(app::MimerApp::new(cc)))),
+    )
+}
