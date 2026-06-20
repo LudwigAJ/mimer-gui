@@ -6,9 +6,11 @@ pub enum TableId {
     EtfsFunds,
     Holdings,
     Documents,
+    Dividends,
     ScheduledJobs,
     JobRuns,
     Alerts,
+    ChartSeriesData,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,8 +36,8 @@ impl SortDirection {
 
     pub fn marker(self) -> &'static str {
         match self {
-            Self::Asc => "^",
-            Self::Desc => "v",
+            Self::Asc => "↑",
+            Self::Desc => "↓",
         }
     }
 }

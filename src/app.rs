@@ -1,5 +1,6 @@
 use crate::api::client::DataProvider;
 use crate::api::types::{ApiConnectionStatus, DataMode};
+use crate::app_info;
 use crate::app_model::{DashboardSnapshot, LoadState, RefreshStatus, SelectedInstrument};
 use crate::charts::{ChartPanelState, PlotRequest};
 use crate::command::{
@@ -22,11 +23,13 @@ use crate::pages::holdings::HoldingsState;
 use crate::pages::jobs::JobsState;
 use crate::pages::portfolio::PortfolioState;
 use crate::pages::settings::SettingsState;
+use crate::pages::spreads::SpreadsState;
 use crate::pages::{
     Page, add_instrument, alerts, analytics, charts as charts_page, compare, curves, diffs,
     dividends, documents, etfs, exposure, fund_detail, hierarchy as hierarchy_page, holdings, jobs,
-    portfolio, settings,
+    portfolio, settings, spreads,
 };
+use crate::source::SourcePolicy;
 use crate::timeseries::TimeSeriesKind;
 use crate::ui_state::LayoutState;
 use eframe::egui;
@@ -42,6 +45,7 @@ enum AppAction {
     Navigate(Page),
     ClearRowOverrides(String),
     Feedback(String),
+    Back,
 }
 
 pub struct MimerApp {
@@ -72,15 +76,15 @@ pub struct MimerApp {
     jobs: JobsState,
     curves: CurvesState,
     compare: CompareState,
+    spreads: SpreadsState,
     settings: SettingsState,
     layout: LayoutState,
     mock_job_message: Option<String>,
+    show_about: bool,
 }
 
 impl MimerApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        configure_context(&cc.egui_ctx);
-
         let provider = MockDataProvider::default();
         let workspaces = provider.load_workspaces();
         let preferences = AppPreferences::load(cc.storage);
@@ -109,6 +113,7 @@ impl MimerApp {
         if let Some(preferences) = preferences {
             preferences.apply(&mut settings, &mut layout);
         }
+        configure_context(&cc.egui_ctx, settings.theme, settings.density);
 
         Self {
             egui_ctx: cc.egui_ctx.clone(),
@@ -138,9 +143,11 @@ impl MimerApp {
             jobs: JobsState::default(),
             curves: CurvesState::default(),
             compare: CompareState::default(),
+            spreads: SpreadsState::default(),
             settings,
             layout,
             mock_job_message: None,
+            show_about: false,
         }
     }
 
@@ -258,6 +265,10 @@ impl MimerApp {
                 self.portfolio.edit_error = None;
                 true
             }
+            Page::Settings if self.settings.has_pending_changes() => {
+                self.settings.revert_pending();
+                true
+            }
             _ => false,
         }
     }
@@ -312,8 +323,8 @@ impl MimerApp {
                     &mut snapshot.selected,
                     &mut self.documents,
                 ) {
-                    pending_page = Some(Page::Diffs);
-                    feedback = Some(CommandOutcome::Navigated(Page::Diffs).feedback());
+                    pending_page = Some(Page::DocumentViewer);
+                    feedback = Some(CommandOutcome::Navigated(Page::DocumentViewer).feedback());
                 }
             }
             Page::Alerts => {
@@ -337,6 +348,8 @@ impl MimerApp {
             | Page::Analytics
             | Page::Curves
             | Page::Compare
+            | Page::Spreads
+            | Page::DocumentViewer
             | Page::Diffs
             | Page::Settings => {}
         }
@@ -447,6 +460,7 @@ impl MimerApp {
                 self.menu_nav(ui, "Add / Resolve Instrument", Page::AddInstrument);
                 self.menu_nav(ui, "Open Selected Instrument", Page::FundDetail);
                 self.menu_nav(ui, "Compare Instruments", Page::Compare);
+                self.menu_nav(ui, "Open Spreads", Page::Spreads);
                 self.menu_nav(ui, "View Holdings", Page::Holdings);
                 self.menu_nav(ui, "View Distributions", Page::Dividends);
                 self.menu_nav(ui, "View Documents", Page::Documents);
@@ -532,6 +546,7 @@ impl MimerApp {
                     "Show Source Conflicts",
                     "MOCK source conflicts in diagnostics",
                 );
+                self.menu_nav(ui, "Show Changes", Page::Diffs);
             });
 
             ui.menu_button("Jobs", |ui| {
@@ -573,17 +588,17 @@ impl MimerApp {
                 }
                 if ui.button("Compact Density").clicked() {
                     self.settings.density = settings::DensityPreference::Compact;
-                    self.command_feedback = "DONE compact density".to_owned();
+                    self.command_feedback = "SETTINGS: density changed to Compact".to_owned();
                     ui.close();
                 }
                 if ui.button("Comfortable Density").clicked() {
                     self.settings.density = settings::DensityPreference::Comfortable;
-                    self.command_feedback = "DONE comfortable density".to_owned();
+                    self.command_feedback = "SETTINGS: density changed to Comfortable".to_owned();
                     ui.close();
                 }
                 if ui.button("Dark Mode").clicked() {
                     self.settings.theme = settings::ThemePreference::Dark;
-                    self.command_feedback = "DONE dark mode preference".to_owned();
+                    self.command_feedback = "SETTINGS: theme changed to Dark".to_owned();
                     ui.close();
                 }
                 if ui.button("Reset Layout").clicked() {
@@ -624,7 +639,11 @@ impl MimerApp {
                     self.command_feedback = CommandOutcome::Legend.feedback();
                     ui.close();
                 }
-                self.menu_mock(ui, "About", "Mimer workstation mock GUI");
+                if ui.button("About").clicked() {
+                    self.show_about = true;
+                    self.command_feedback = "CMD: opened About".to_owned();
+                    ui.close();
+                }
             });
         });
     }
@@ -657,36 +676,17 @@ impl MimerApp {
     fn top_toolbar(&mut self, ui: &mut egui::Ui) {
         let mut run_command = false;
         let mut refresh_clicked = false;
-        let toolbar_data = self.snapshot.as_loaded().map(|snapshot| {
-            (
-                snapshot.data_mode.as_str(),
-                snapshot.data_status.as_str(),
-                ApiConnectionStatus::DisconnectedMock.as_str(),
-                snapshot.workspace.name.clone(),
-                snapshot.workspaces.clone(),
-                snapshot.last_refresh_at.clone(),
-            )
-        });
+        let toolbar_data = self
+            .snapshot
+            .as_loaded()
+            .map(|snapshot| (snapshot.workspace.name.clone(), snapshot.workspaces.clone()));
 
         ui.horizontal(|ui| {
-            ui.strong("Mimer");
+            ui.strong(app_info::APP_NAME);
+            ui.label(egui::RichText::new(app_info::version_label()).weak());
             ui.separator();
 
-            if let Some((
-                data_mode,
-                data_status,
-                api_status,
-                workspace_name,
-                workspaces,
-                last_refresh_at,
-            )) = toolbar_data.as_ref()
-            {
-                ui.label(format!("Mode: {data_mode}"));
-                ui.separator();
-                ui.label(format!("Data: {data_status}"));
-                ui.separator();
-                ui.label(format!("API: {api_status}"));
-                ui.separator();
+            if let Some((workspace_name, workspaces)) = toolbar_data.as_ref() {
                 ui.label("WS:");
 
                 egui::ComboBox::from_id_salt("workspace_selector")
@@ -705,18 +705,16 @@ impl MimerApp {
                 if ui.button("Refresh").clicked() {
                     refresh_clicked = true;
                 }
-
-                ui.separator();
-                ui.label(format!("Ref: {last_refresh_at}"));
             } else {
-                ui.label("Mode: unavailable");
+                ui.label("WS: unavailable");
                 ui.separator();
             }
 
             ui.separator();
             ui.label("Cmd:");
+            let command_width = (ui.available_width() * 0.42).clamp(280.0, 620.0);
             let command_response = ui.add_sized(
-                [260.0, 20.0],
+                [command_width, 20.0],
                 egui::TextEdit::singleline(&mut self.command_input)
                     .hint_text("ticker / page / command"),
             );
@@ -789,21 +787,16 @@ impl MimerApp {
                 Some(snapshot) => {
                     ui.monospace(format!("WS: {}", snapshot.workspace.name));
                     ui.separator();
-                    if snapshot.selected.is_empty() {
-                        ui.monospace(format!(
-                            "Selected: - | Mode: {} | API: {}",
-                            snapshot.data_mode.as_str(),
-                            ApiConnectionStatus::DisconnectedMock.as_str()
-                        ));
-                    } else {
-                        ui.monospace(snapshot.selected_context_label());
-                    }
+                    ui.monospace(snapshot.selected_context_label())
+                        .on_hover_text(snapshot.selected_subject_tooltip());
+                    ui.separator();
+                    ui.monospace(format!("Page: {}", self.page.label()));
                     if !snapshot.selected.is_empty() && ui.button("Clear").clicked() {
                         snapshot.selected.clear();
                     }
                 }
                 None => {
-                    ui.monospace("WS: - | Selected: - | Mode: Mock | API: Disconnected");
+                    ui.monospace("WS: - | Selected: - | Page: -");
                 }
             }
         });
@@ -831,15 +824,38 @@ impl MimerApp {
             .as_loaded()
             .map(|snapshot| snapshot.last_refresh_at.as_str())
             .unwrap_or("-");
+        let (workspace, mode, data_status, base_currency) = self
+            .snapshot
+            .as_loaded()
+            .map(|snapshot| {
+                (
+                    snapshot.workspace.name.as_str(),
+                    snapshot.data_mode.as_str(),
+                    snapshot.data_status.as_str(),
+                    snapshot.portfolio_summary.base_currency.as_str(),
+                )
+            })
+            .unwrap_or(("-", "MOCK", "-", "-"));
 
         ui.horizontal(|ui| {
-            ui.monospace("Status: MOCK");
+            ui.monospace(format!("WS: {workspace}"));
             ui.separator();
-            ui.monospace("API: DISCONNECTED");
+            ui.monospace(format!("Mode: {mode}"));
+            ui.separator();
+            ui.monospace(format!("Data: {data_status}"));
+            ui.separator();
+            ui.monospace(format!(
+                "API: {}",
+                ApiConnectionStatus::DisconnectedMock.as_str()
+            ));
+            ui.separator();
+            ui.monospace(format!("Base: {base_currency}"));
             ui.separator();
             ui.monospace(format!("Last refresh: {last_refresh}"));
             ui.separator();
             ui.monospace(format!("{running_jobs} jobs running"));
+            ui.separator();
+            ui.monospace(self.settings.source_policy.label());
             ui.separator();
             let history_label = if self.command_history.is_empty() {
                 "cmd hist 0".to_owned()
@@ -1049,7 +1065,7 @@ impl MimerApp {
                         ui.monospace(format!("Hash: {}", document.content_hash_change));
                         ui.monospace(format!("Checked: {}", document.last_checked));
                         ui.monospace("Mock diff: metadata-only comparison");
-                        if ui.button("Open Diffs").clicked() {
+                        if ui.button("Show Changes").clicked() {
                             pending_page = Some(Page::Diffs);
                         }
                         ui.separator();
@@ -1166,6 +1182,8 @@ impl MimerApp {
                 | Page::Analytics
                 | Page::Curves
                 | Page::Compare
+                | Page::Spreads
+                | Page::DocumentViewer
                 | Page::Diffs
                 | Page::Settings => {}
             }
@@ -1287,7 +1305,7 @@ impl MimerApp {
                 if ui.button("Compare").clicked() {
                     pending_page = Some(Page::Compare);
                 }
-                if ui.button("Diff").clicked() {
+                if ui.button("Changes").clicked() {
                     pending_page = Some(Page::Diffs);
                 }
                 if ui.button("Documents").clicked() {
@@ -1358,16 +1376,22 @@ impl MimerApp {
                             ("plot VUSA", "chart selected listing price"),
                             ("plot nav vs price VUSA", "chart NAV with price overlay"),
                             ("plot VUSA vs ISF", "open Charts with comparison overlay"),
+                            ("spread VUSA JEPG", "open 1-to-1 spread workflow"),
+                            ("VUSA - JEPG", "same as spread VUSA JEPG"),
+                            ("plot spread VUSA JEPG", "plot mock spread context"),
                             ("overlay ISF", "add a comparison to the active chart"),
                             ("clear overlays", "remove chart overlays"),
                             ("compare VUSA ISF", "open Compare page"),
-                            ("diff VUSA holdings", "open mock diff topic"),
+                            ("diff VUSA holdings", "open Changes for mock diff topic"),
+                            ("open document", "open selected document inside Mimer"),
                             ("show overrides", "open Analytics override list"),
                             ("clear override(s)", "clear selected row or all overrides"),
                             ("diagnostics", "open Analytics diagnostics"),
                             ("back / forward / home", "navigate stack"),
                             ("refresh", "reload mock snapshot"),
                             ("legend", "open data status legend"),
+                            ("right-click rows", "context menus on Portfolio, ETFs, Documents, Jobs, Alerts"),
+                            ("double-click document", "open in-app document viewer"),
                             (
                                 "toggle inspector/nav/context/status",
                                 "show or hide shell panels",
@@ -1407,6 +1431,41 @@ impl MimerApp {
             });
     }
 
+    fn about_window(&mut self, ctx: &egui::Context) {
+        if !self.show_about {
+            return;
+        }
+
+        egui::Window::new("About Mimer")
+            .open(&mut self.show_about)
+            .resizable(false)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                ui.strong(app_info::APP_NAME);
+                ui.monospace(app_info::version_label());
+                ui.separator();
+                egui::Grid::new("about_mimer_grid")
+                    .num_columns(2)
+                    .striped(true)
+                    .show(ui, |ui| {
+                        ui.label("Status");
+                        ui.monospace("alpha / mock");
+                        ui.end_row();
+                        ui.label("Backend");
+                        ui.monospace("mock/local only");
+                        ui.end_row();
+                        ui.label("API");
+                        ui.monospace(ApiConnectionStatus::DisconnectedMock.as_str());
+                        ui.end_row();
+                        ui.label("Build");
+                        ui.monospace(app_info::window_title());
+                        ui.end_row();
+                    });
+                ui.separator();
+                ui.label("Not financial advice. Data may be mock, stale, incomplete, or manually overridden.");
+            });
+    }
+
     fn central_content(&mut self, ui: &mut egui::Ui) {
         let mut action = None;
         match &mut self.snapshot {
@@ -1438,6 +1497,7 @@ impl MimerApp {
                     &mut self.jobs,
                     &mut self.curves,
                     &mut self.compare,
+                    &mut self.spreads,
                     &mut self.settings,
                     &mut self.layout,
                     &mut self.selected_workspace_id,
@@ -1469,6 +1529,10 @@ impl MimerApp {
             AppAction::Feedback(message) => {
                 self.command_feedback = message;
             }
+            AppAction::Back => {
+                let outcome = self.go_back();
+                self.command_feedback = outcome.feedback();
+            }
         }
     }
 
@@ -1499,6 +1563,26 @@ impl MimerApp {
         self.page = Page::Charts;
         self.navigation.open(entry);
         self.command_feedback = CommandOutcome::Plot(label).feedback();
+    }
+
+    fn selected_document_entry(&mut self) -> Option<NavigationEntry> {
+        let snapshot = self.snapshot.as_loaded()?;
+        let index = self
+            .documents
+            .table
+            .selected_index()
+            .filter(|index| snapshot.documents.get(*index).is_some())
+            .or_else(|| {
+                let selected_fund_id = snapshot.selected.fund_id.as_deref()?;
+                snapshot
+                    .documents
+                    .iter()
+                    .position(|document| document.fund_id == selected_fund_id)
+            })
+            .or_else(|| (!snapshot.documents.is_empty()).then_some(0))?;
+        let document = snapshot.documents.get(index)?;
+        self.documents.table.select(index);
+        Some(document_navigation_entry(snapshot, document))
     }
 
     fn go_back(&mut self) -> CommandOutcome {
@@ -1619,6 +1703,7 @@ impl MimerApp {
         jobs_state: &mut JobsState,
         curves_state: &mut CurvesState,
         compare_state: &mut CompareState,
+        spreads_state: &mut SpreadsState,
         settings_state: &mut SettingsState,
         layout_state: &mut LayoutState,
         selected_workspace_id: &mut String,
@@ -1647,6 +1732,7 @@ impl MimerApp {
                         portfolio::PortfolioAction::ClearRowOverrides { listing_id } => {
                             AppAction::ClearRowOverrides(listing_id)
                         }
+                        portfolio::PortfolioAction::Navigate(page) => AppAction::Navigate(page),
                         portfolio::PortfolioAction::Feedback(message) => {
                             AppAction::Feedback(message)
                         }
@@ -1654,10 +1740,18 @@ impl MimerApp {
                 }
             }
             Page::Etfs => {
-                if etfs::render(ui, &snapshot.funds, &mut snapshot.selected, etfs_state)
-                    && let Some(entry) = selected_navigation_entry(snapshot, Page::FundDetail)
+                if let Some(action) =
+                    etfs::render(ui, &snapshot.funds, &mut snapshot.selected, etfs_state)
                 {
-                    return Some(AppAction::Open(entry));
+                    return match action {
+                        etfs::EtfsAction::OpenDetail => {
+                            selected_navigation_entry(snapshot, Page::FundDetail)
+                                .map(AppAction::Open)
+                        }
+                        etfs::EtfsAction::Plot(request) => Some(AppAction::Plot(request)),
+                        etfs::EtfsAction::Navigate(page) => Some(AppAction::Navigate(page)),
+                        etfs::EtfsAction::Feedback(message) => Some(AppAction::Feedback(message)),
+                    };
                 }
             }
             Page::Hierarchy => {
@@ -1750,14 +1844,24 @@ impl MimerApp {
                 );
             }
             Page::Documents => {
-                if documents::render(
+                if let Some(action) = documents::render(
                     ui,
                     &snapshot.documents,
                     &snapshot.funds,
                     &mut snapshot.selected,
                     documents_state,
                 ) {
-                    return Some(AppAction::Navigate(Page::Diffs));
+                    return map_document_action(snapshot, action);
+                }
+            }
+            Page::DocumentViewer => {
+                if let Some(action) = documents::render_viewer(
+                    ui,
+                    &snapshot.documents,
+                    &snapshot.funds,
+                    documents_state,
+                ) {
+                    return map_document_action(snapshot, action);
                 }
             }
             Page::Jobs => {
@@ -1790,17 +1894,22 @@ impl MimerApp {
                     });
                 }
             }
+            Page::Spreads => {
+                spreads::render(ui, spreads_state, &snapshot.funds);
+            }
             Page::Diffs => {
                 diffs::render(ui);
             }
             Page::Settings => {
-                settings::render(
+                if let Some(action) = settings::render(
                     ui,
                     settings_state,
                     layout_state,
                     &snapshot.workspaces,
                     selected_workspace_id,
-                );
+                ) {
+                    return Some(AppAction::Feedback(settings_action_feedback(&action)));
+                }
             }
         }
         None
@@ -1881,6 +1990,40 @@ impl MimerApp {
                 self.page = Page::Compare;
                 self.navigation.open(entry);
                 CommandOutcome::Compare { left, right }
+            }
+            CommandAction::Spread {
+                left_fund_id,
+                right_fund_id,
+                plot,
+            } => {
+                let (left, right, plot_request) = {
+                    let Some(snapshot) = self.snapshot.as_loaded() else {
+                        return CommandOutcome::Error("no data loaded".to_owned());
+                    };
+                    let left = selection_label(snapshot, &left_fund_id, None);
+                    let right = selection_label(snapshot, &right_fund_id, None);
+                    let mut request = compare::plot_comparison_request(
+                        &snapshot.funds,
+                        &left_fund_id,
+                        &right_fund_id,
+                    );
+                    if let Some(request) = request.as_mut() {
+                        request.label = format!("Spread {left} - {right} Price");
+                    }
+                    (left, right, request)
+                };
+
+                if plot {
+                    let Some(request) = plot_request else {
+                        return CommandOutcome::Error("spread plot subject unavailable".to_owned());
+                    };
+                    self.open_plot(request);
+                } else {
+                    spreads::set_spread(&mut self.spreads, left_fund_id, right_fund_id);
+                    self.page = Page::Spreads;
+                }
+
+                CommandOutcome::Spread { left, right, plot }
             }
             CommandAction::Diff {
                 fund_id,
@@ -2063,6 +2206,13 @@ impl MimerApp {
                     CommandOutcome::Error("no selected instrument".to_owned())
                 }
             }
+            CommandAction::OpenDocument => {
+                let Some(entry) = self.selected_document_entry() else {
+                    return CommandOutcome::Error("no selected document".to_owned());
+                };
+                self.open_navigation_entry(entry);
+                CommandOutcome::Navigated(Page::DocumentViewer)
+            }
             CommandAction::NoMatch(query) => CommandOutcome::NoMatch(query),
             CommandAction::Empty => CommandOutcome::Empty,
         }
@@ -2144,6 +2294,64 @@ fn selected_navigation_entry(snapshot: &DashboardSnapshot, page: Page) -> Option
     )
 }
 
+fn document_navigation_entry(
+    snapshot: &DashboardSnapshot,
+    document: &crate::domain::DocumentSnapshot,
+) -> NavigationEntry {
+    let label = format!("{} {}", document.ticker, document.document_type);
+    NavigationEntry::new(
+        AnalysisSubject::Fund(document.fund_id.clone()),
+        label.clone(),
+        Page::DocumentViewer,
+    )
+    .with_breadcrumbs(vec![
+        snapshot.workspace.name.clone(),
+        "Documents".to_owned(),
+        label,
+    ])
+}
+
+fn map_document_action(
+    snapshot: &DashboardSnapshot,
+    action: documents::DocumentsAction,
+) -> Option<AppAction> {
+    match action {
+        documents::DocumentsAction::OpenDocument {
+            fund_id,
+            ticker,
+            document_type,
+        } => {
+            let document = snapshot.documents.iter().find(|document| {
+                document.fund_id == fund_id
+                    && document.ticker == ticker
+                    && document.document_type == document_type
+            })?;
+            Some(AppAction::Open(document_navigation_entry(
+                snapshot, document,
+            )))
+        }
+        documents::DocumentsAction::Back => Some(AppAction::Back),
+        documents::DocumentsAction::ShowChanges => Some(AppAction::Navigate(Page::Diffs)),
+        documents::DocumentsAction::Feedback(message) => Some(AppAction::Feedback(message)),
+    }
+}
+
+fn settings_action_feedback(action: &settings::SettingsAction) -> String {
+    match action {
+        settings::SettingsAction::ThemeChanged(theme) => {
+            format!("SETTINGS: theme changed to {}", theme.as_str())
+        }
+        settings::SettingsAction::DensityChanged(density) => {
+            format!("SETTINGS: density changed to {}", density.as_str())
+        }
+        settings::SettingsAction::SourcePolicyChanged(policy) => {
+            format!("SETTINGS: source policy {}", policy.label())
+        }
+        settings::SettingsAction::PendingApplied => "SETTINGS: saved".to_owned(),
+        settings::SettingsAction::PendingReverted => "SETTINGS: reverted".to_owned(),
+    }
+}
+
 fn selected_plot_label(snapshot: &DashboardSnapshot, series_kind: TimeSeriesKind) -> String {
     snapshot
         .selected
@@ -2222,6 +2430,7 @@ struct AppPreferences {
     show_status_bar: Option<bool>,
     density: Option<settings::DensityPreference>,
     theme: Option<settings::ThemePreference>,
+    source_policy: Option<SourcePolicy>,
 }
 
 impl AppPreferences {
@@ -2244,6 +2453,7 @@ impl AppPreferences {
             show_status_bar: Some(layout.show_status_bar),
             density: Some(settings.density),
             theme: Some(settings.theme),
+            source_policy: Some(settings.source_policy.clone()),
         }
     }
 
@@ -2266,6 +2476,9 @@ impl AppPreferences {
         if let Some(theme) = self.theme {
             settings.theme = theme;
         }
+        if let Some(source_policy) = self.source_policy.clone() {
+            settings.source_policy = source_policy;
+        }
     }
 
     fn encode(&self) -> String {
@@ -2284,6 +2497,9 @@ impl AppPreferences {
             self.density
                 .map(|value| format!("density={}", value.as_str())),
             self.theme.map(|value| format!("theme={}", value.as_str())),
+            self.source_policy
+                .as_ref()
+                .map(|value| format!("source_policy={}", value.encode())),
         ]
         .into_iter()
         .flatten()
@@ -2319,6 +2535,9 @@ impl AppPreferences {
                 "theme" => {
                     preferences.theme = settings::ThemePreference::from_str(value.trim());
                 }
+                "source_policy" => {
+                    preferences.source_policy = SourcePolicy::decode(value.trim());
+                }
                 _ => {}
             }
         }
@@ -2341,6 +2560,7 @@ fn decode_bool(value: &str) -> Option<bool> {
 impl eframe::App for MimerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_refresh_worker();
+        configure_context(&self.egui_ctx, self.settings.theme, self.settings.density);
         self.handle_shortcuts(ui);
         let workspace_before = self.selected_workspace_id.clone();
 
@@ -2386,10 +2606,12 @@ impl eframe::App for MimerApp {
 
         self.command_help_window(ui.ctx());
         self.status_legend_window(ui.ctx());
+        self.about_window(ui.ctx());
 
         if workspace_before != self.selected_workspace_id {
             self.refresh_data();
         }
+        configure_context(&self.egui_ctx, self.settings.theme, self.settings.density);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
@@ -2465,10 +2687,30 @@ fn select_workspace(workspaces: &[Workspace], workspace_id: &str) -> Workspace {
         })
 }
 
-fn configure_context(ctx: &egui::Context) {
-    let mut style = (*ctx.global_style()).clone();
-    style.spacing.item_spacing = egui::vec2(6.0, 3.0);
-    style.spacing.button_padding = egui::vec2(5.0, 1.0);
-    style.visuals.striped = true;
-    ctx.set_global_style(style);
+fn configure_context(
+    ctx: &egui::Context,
+    theme: settings::ThemePreference,
+    density: settings::DensityPreference,
+) {
+    ctx.set_theme(match theme {
+        settings::ThemePreference::System => egui::ThemePreference::System,
+        settings::ThemePreference::Light => egui::ThemePreference::Light,
+        settings::ThemePreference::Dark => egui::ThemePreference::Dark,
+    });
+    ctx.all_styles_mut(|style| {
+        match density {
+            settings::DensityPreference::Compact => {
+                style.spacing.item_spacing = egui::vec2(6.0, 3.0);
+                style.spacing.button_padding = egui::vec2(5.0, 1.0);
+                style.spacing.interact_size = egui::vec2(40.0, 18.0);
+            }
+            settings::DensityPreference::Comfortable => {
+                style.spacing.item_spacing = egui::vec2(8.0, 5.0);
+                style.spacing.button_padding = egui::vec2(7.0, 3.0);
+                style.spacing.interact_size = egui::vec2(44.0, 22.0);
+            }
+        }
+        style.interaction.tooltip_delay = 0.85;
+        style.visuals.striped = true;
+    });
 }

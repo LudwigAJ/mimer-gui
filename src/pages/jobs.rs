@@ -1,9 +1,25 @@
 use crate::domain::{JobRun, JobStatus, ScheduledJob};
 use crate::filter::any_contains_ci;
-use crate::pages::{bool_text, format_number, format_source, header_cell, page_heading};
-use crate::table_state::{TableId, TableState};
+use crate::pages::{
+    bool_text, format_number, format_source, header_cell, page_heading, sortable_header_cell,
+};
+use crate::table_state::{SortSpec, TableId, TableState};
 use eframe::egui::{self, Color32};
 use egui_extras::{Column, TableBuilder};
+use std::cmp::Ordering;
+
+const COL_NAME: &str = "name";
+const COL_TYPE: &str = "type";
+const COL_SOURCE: &str = "source";
+const COL_ACTIVE: &str = "active";
+const COL_LAST_RUN: &str = "last_run";
+const COL_NEXT_RUN: &str = "next_run";
+const COL_STATUS: &str = "status";
+const COL_STARTED: &str = "started";
+const COL_FINISHED: &str = "finished";
+const COL_INSERTED: &str = "inserted";
+const COL_UPDATED: &str = "updated";
+const COL_FAILED: &str = "failed";
 
 #[derive(Clone, Debug)]
 pub struct JobsState {
@@ -48,9 +64,9 @@ pub fn render(
             ui.add_space(6.0);
             filters(ui, state);
             ui.add_space(4.0);
-            scheduled_jobs_table(ui, scheduled_jobs, state);
+            scheduled_jobs_table(ui, scheduled_jobs, mock_job_message, state);
             ui.add_space(8.0);
-            job_runs_table(ui, job_runs, state);
+            job_runs_table(ui, job_runs, mock_job_message, state);
         });
 }
 
@@ -77,7 +93,7 @@ fn handle_scheduled_job_keyboard(
     mock_job_message: &mut Option<String>,
     state: &mut JobsState,
 ) -> bool {
-    let visible_indices = visible_scheduled_job_indices(scheduled_jobs, &state.filter);
+    let visible_indices = visible_scheduled_job_indices(scheduled_jobs, state);
     let mut moved = false;
     if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
         state
@@ -121,7 +137,7 @@ fn handle_job_run_keyboard(
     mock_job_message: &mut Option<String>,
     state: &mut JobsState,
 ) -> bool {
-    let visible_indices = visible_job_run_indices(job_runs, &state.filter);
+    let visible_indices = visible_job_run_indices(job_runs, state);
     let mut moved = false;
     if ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
         state.runs_table.selection.move_by(&visible_indices, -1);
@@ -174,8 +190,13 @@ fn filters(ui: &mut egui::Ui, state: &mut JobsState) {
     });
 }
 
-fn scheduled_jobs_table(ui: &mut egui::Ui, scheduled_jobs: &[ScheduledJob], state: &mut JobsState) {
-    let filtered_jobs = visible_scheduled_job_indices(scheduled_jobs, &state.filter);
+fn scheduled_jobs_table(
+    ui: &mut egui::Ui,
+    scheduled_jobs: &[ScheduledJob],
+    mock_job_message: &mut Option<String>,
+    state: &mut JobsState,
+) {
+    let filtered_jobs = visible_scheduled_job_indices(scheduled_jobs, state);
     state
         .scheduled_table
         .selection
@@ -201,29 +222,56 @@ fn scheduled_jobs_table(ui: &mut egui::Ui, scheduled_jobs: &[ScheduledJob], stat
         .column(Column::initial(128.0).at_least(108.0))
         .column(Column::remainder().at_least(128.0))
         .header(18.0, |mut header| {
-            for label in [
-                "Name", "Type", "Source", "Cron", "Active", "Last run", "Next run",
-            ] {
-                header.col(|ui| header_cell(ui, label));
-            }
+            header.col(|ui| sortable_header_cell(ui, &mut state.scheduled_table, COL_NAME, "Name"));
+            header.col(|ui| sortable_header_cell(ui, &mut state.scheduled_table, COL_TYPE, "Type"));
+            header.col(|ui| {
+                sortable_header_cell(ui, &mut state.scheduled_table, COL_SOURCE, "Source")
+            });
+            header.col(|ui| header_cell(ui, "Cron"));
+            header.col(|ui| {
+                sortable_header_cell(ui, &mut state.scheduled_table, COL_ACTIVE, "Active")
+            });
+            header.col(|ui| {
+                sortable_header_cell(ui, &mut state.scheduled_table, COL_LAST_RUN, "Last run")
+            });
+            header.col(|ui| {
+                sortable_header_cell(ui, &mut state.scheduled_table, COL_NEXT_RUN, "Next run")
+            });
         })
         .body(|mut body| {
             for index in filtered_jobs {
-                let job = &scheduled_jobs[index];
+                let job = scheduled_jobs[index].clone();
                 body.row(20.0, |mut row| {
                     row.col(|ui| {
-                        if ui
-                            .selectable_label(
-                                state.scheduled_table.selection.is_selected(index)
-                                    && state.runs_table.selected_index().is_none(),
-                                &job.name,
-                            )
-                            .clicked()
-                        {
+                        let response = ui.selectable_label(
+                            state.scheduled_table.selection.is_selected(index)
+                                && state.runs_table.selected_index().is_none(),
+                            &job.name,
+                        );
+                        if response.clicked() {
                             state.scheduled_table.select(index);
                             state.runs_table.clear_selection();
                             state.active_table = TableId::ScheduledJobs;
                         }
+                        response.context_menu(|ui| {
+                            if ui.button("Run Now").clicked() {
+                                *mock_job_message = Some(format!("QUEUED mock job {}", job.name));
+                                ui.close();
+                            }
+                            if ui.button("Show Runs").clicked() {
+                                *mock_job_message = Some(format!("DETAIL runs for {}", job.name));
+                                ui.close();
+                            }
+                            if ui.button("Show Log").clicked() {
+                                *mock_job_message =
+                                    Some(format!("LOG mock scheduled job {}", job.name));
+                                ui.close();
+                            }
+                            if ui.button("Copy Row Label").clicked() {
+                                ui.copy_text(job.name.clone());
+                                ui.close();
+                            }
+                        });
                     });
                     row.col(|ui| {
                         ui.label(&job.job_type);
@@ -248,8 +296,13 @@ fn scheduled_jobs_table(ui: &mut egui::Ui, scheduled_jobs: &[ScheduledJob], stat
         });
 }
 
-fn job_runs_table(ui: &mut egui::Ui, job_runs: &[JobRun], state: &mut JobsState) {
-    let filtered_runs = visible_job_run_indices(job_runs, &state.filter);
+fn job_runs_table(
+    ui: &mut egui::Ui,
+    job_runs: &[JobRun],
+    mock_job_message: &mut Option<String>,
+    state: &mut JobsState,
+) {
+    let filtered_runs = visible_job_run_indices(job_runs, state);
     state.runs_table.selection.retain_visible(&filtered_runs);
     ui.label(
         egui::RichText::new(format!(
@@ -274,29 +327,51 @@ fn job_runs_table(ui: &mut egui::Ui, job_runs: &[JobRun], state: &mut JobsState)
         .column(Column::initial(70.0).at_least(56.0))
         .column(Column::remainder().at_least(180.0).clip(true))
         .header(18.0, |mut header| {
-            for label in [
-                "Type", "Source", "Status", "Started", "Finished", "Inserted", "Updated", "Failed",
-                "Message",
-            ] {
-                header.col(|ui| header_cell(ui, label));
-            }
+            header.col(|ui| sortable_header_cell(ui, &mut state.runs_table, COL_TYPE, "Type"));
+            header.col(|ui| sortable_header_cell(ui, &mut state.runs_table, COL_SOURCE, "Source"));
+            header.col(|ui| sortable_header_cell(ui, &mut state.runs_table, COL_STATUS, "Status"));
+            header
+                .col(|ui| sortable_header_cell(ui, &mut state.runs_table, COL_STARTED, "Started"));
+            header.col(|ui| {
+                sortable_header_cell(ui, &mut state.runs_table, COL_FINISHED, "Finished")
+            });
+            header.col(|ui| {
+                sortable_header_cell(ui, &mut state.runs_table, COL_INSERTED, "Inserted")
+            });
+            header
+                .col(|ui| sortable_header_cell(ui, &mut state.runs_table, COL_UPDATED, "Updated"));
+            header.col(|ui| sortable_header_cell(ui, &mut state.runs_table, COL_FAILED, "Failed"));
+            header.col(|ui| header_cell(ui, "Message"));
         })
         .body(|mut body| {
             for index in filtered_runs {
-                let run = &job_runs[index];
+                let run = job_runs[index].clone();
                 body.row(20.0, |mut row| {
                     row.col(|ui| {
-                        if ui
-                            .selectable_label(
-                                state.runs_table.selection.is_selected(index),
-                                &run.job_type,
-                            )
-                            .clicked()
-                        {
+                        let response = ui.selectable_label(
+                            state.runs_table.selection.is_selected(index),
+                            &run.job_type,
+                        );
+                        if response.clicked() {
                             state.runs_table.select(index);
                             state.scheduled_table.clear_selection();
                             state.active_table = TableId::JobRuns;
                         }
+                        response.context_menu(|ui| {
+                            if ui.button("Show Runs").clicked() {
+                                *mock_job_message = Some(format!("DETAIL run {}", run.id));
+                                ui.close();
+                            }
+                            if ui.button("Show Log").clicked() {
+                                *mock_job_message =
+                                    Some(format!("LOG {} | {}", run.id, run.message));
+                                ui.close();
+                            }
+                            if ui.button("Copy Row Label").clicked() {
+                                ui.copy_text(run.id.clone());
+                                ui.close();
+                            }
+                        });
                     });
                     row.col(|ui| {
                         ui.monospace(format_source(&run.source));
@@ -327,22 +402,101 @@ fn job_runs_table(ui: &mut egui::Ui, job_runs: &[JobRun], state: &mut JobsState)
         });
 }
 
-fn visible_scheduled_job_indices(scheduled_jobs: &[ScheduledJob], filter: &str) -> Vec<usize> {
-    scheduled_jobs
+fn visible_scheduled_job_indices(scheduled_jobs: &[ScheduledJob], state: &JobsState) -> Vec<usize> {
+    let mut indices = scheduled_jobs
         .iter()
         .enumerate()
-        .filter(|(_, job)| scheduled_job_matches(job, filter))
+        .filter(|(_, job)| scheduled_job_matches(job, &state.filter))
         .map(|(index, _)| index)
-        .collect()
+        .collect::<Vec<_>>();
+    sort_scheduled_job_indices(
+        scheduled_jobs,
+        &mut indices,
+        state.scheduled_table.sort.as_ref(),
+    );
+    indices
 }
 
-fn visible_job_run_indices(job_runs: &[JobRun], filter: &str) -> Vec<usize> {
-    job_runs
+fn visible_job_run_indices(job_runs: &[JobRun], state: &JobsState) -> Vec<usize> {
+    let mut indices = job_runs
         .iter()
         .enumerate()
-        .filter(|(_, run)| job_run_matches(run, filter))
+        .filter(|(_, run)| job_run_matches(run, &state.filter))
         .map(|(index, _)| index)
-        .collect()
+        .collect::<Vec<_>>();
+    sort_job_run_indices(job_runs, &mut indices, state.runs_table.sort.as_ref());
+    indices
+}
+
+fn sort_scheduled_job_indices(
+    scheduled_jobs: &[ScheduledJob],
+    indices: &mut [usize],
+    sort: Option<&SortSpec>,
+) {
+    let Some(sort) = sort else {
+        return;
+    };
+
+    indices.sort_by(|left, right| {
+        sort.direction
+            .apply(compare_scheduled_jobs(
+                &scheduled_jobs[*left],
+                &scheduled_jobs[*right],
+                &sort.column,
+            ))
+            .then_with(|| scheduled_jobs[*left].name.cmp(&scheduled_jobs[*right].name))
+    });
+}
+
+fn sort_job_run_indices(job_runs: &[JobRun], indices: &mut [usize], sort: Option<&SortSpec>) {
+    let Some(sort) = sort else {
+        return;
+    };
+
+    indices.sort_by(|left, right| {
+        sort.direction
+            .apply(compare_job_runs(
+                &job_runs[*left],
+                &job_runs[*right],
+                &sort.column,
+            ))
+            .then_with(|| job_runs[*left].id.cmp(&job_runs[*right].id))
+    });
+}
+
+fn compare_scheduled_jobs(left: &ScheduledJob, right: &ScheduledJob, column: &str) -> Ordering {
+    match column {
+        COL_NAME => left.name.cmp(&right.name),
+        COL_TYPE => left.job_type.cmp(&right.job_type),
+        COL_SOURCE => left.source.cmp(&right.source),
+        COL_ACTIVE => left.active.cmp(&right.active),
+        COL_LAST_RUN => left.last_run.cmp(&right.last_run),
+        COL_NEXT_RUN => left.next_run.cmp(&right.next_run),
+        _ => Ordering::Equal,
+    }
+}
+
+fn compare_job_runs(left: &JobRun, right: &JobRun, column: &str) -> Ordering {
+    match column {
+        COL_TYPE => left.job_type.cmp(&right.job_type),
+        COL_SOURCE => left.source.cmp(&right.source),
+        COL_STATUS => job_status_rank(left.status).cmp(&job_status_rank(right.status)),
+        COL_STARTED => left.started.cmp(&right.started),
+        COL_FINISHED => left.finished.cmp(&right.finished),
+        COL_INSERTED => left.inserted.cmp(&right.inserted),
+        COL_UPDATED => left.updated.cmp(&right.updated),
+        COL_FAILED => left.failed.cmp(&right.failed),
+        _ => Ordering::Equal,
+    }
+}
+
+fn job_status_rank(status: JobStatus) -> u8 {
+    match status {
+        JobStatus::Queued => 0,
+        JobStatus::Running => 1,
+        JobStatus::Succeeded => 2,
+        JobStatus::Failed => 3,
+    }
 }
 
 fn scheduled_job_matches(job: &ScheduledJob, filter: &str) -> bool {
@@ -381,5 +535,59 @@ fn status_color(status: JobStatus) -> Color32 {
         JobStatus::Running => Color32::from_rgb(100, 170, 220),
         JobStatus::Succeeded => Color32::from_rgb(120, 190, 120),
         JobStatus::Failed => Color32::from_rgb(230, 110, 95),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scheduled_job(name: &str, next_run: &str) -> ScheduledJob {
+        ScheduledJob {
+            name: name.to_owned(),
+            job_type: "prices".to_owned(),
+            source: "mock".to_owned(),
+            cron_schedule: "* * * * *".to_owned(),
+            active: true,
+            last_run: "2026-06-19".to_owned(),
+            next_run: next_run.to_owned(),
+        }
+    }
+
+    fn job_run(id: &str, failed: u32) -> JobRun {
+        JobRun {
+            id: id.to_owned(),
+            job_type: "prices".to_owned(),
+            source: "mock".to_owned(),
+            status: JobStatus::Succeeded,
+            started: "2026-06-20".to_owned(),
+            finished: Some("2026-06-20".to_owned()),
+            inserted: 0,
+            updated: 0,
+            failed,
+            message: "done".to_owned(),
+        }
+    }
+
+    #[test]
+    fn sorts_scheduled_jobs_by_next_run() {
+        let jobs = vec![
+            scheduled_job("late", "2026-06-22"),
+            scheduled_job("early", "2026-06-21"),
+        ];
+        let mut state = JobsState::default();
+        state.scheduled_table.toggle_sort(COL_NEXT_RUN);
+
+        assert_eq!(visible_scheduled_job_indices(&jobs, &state), vec![1, 0]);
+    }
+
+    #[test]
+    fn sorts_job_runs_by_failed_desc() {
+        let runs = vec![job_run("a", 0), job_run("b", 2)];
+        let mut state = JobsState::default();
+        state.runs_table.toggle_sort(COL_FAILED);
+        state.runs_table.toggle_sort(COL_FAILED);
+
+        assert_eq!(visible_job_run_indices(&runs, &state), vec![1, 0]);
     }
 }

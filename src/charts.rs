@@ -1,5 +1,7 @@
 use crate::app_model::SelectedInstrument;
 use crate::domain::AnalysisSubject;
+use crate::source::SourceSelection;
+use crate::table_state::{TableId, TableState};
 use crate::timeseries::TimeSeriesKind;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,6 +177,8 @@ pub struct ChartPanelState {
     pub show_table: bool,
     pub recent_plots: Vec<PlotRequest>,
     pub overlay_subject_key: String,
+    pub source_selection: SourceSelection,
+    pub data_table: TableState,
 }
 
 impl Default for ChartPanelState {
@@ -185,6 +189,8 @@ impl Default for ChartPanelState {
             show_table: true,
             recent_plots: Vec::new(),
             overlay_subject_key: String::new(),
+            source_selection: SourceSelection::Canonical,
+            data_table: TableState::new(TableId::ChartSeriesData),
         }
     }
 }

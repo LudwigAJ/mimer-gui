@@ -1,8 +1,12 @@
 use crate::app_model::SelectedInstrument;
-use crate::domain::Fund;
+use crate::charts::PlotRequest;
+use crate::domain::{AnalysisSubject, Fund};
 use crate::filter::any_contains_ci;
-use crate::pages::{format_pct, format_source, header_cell, page_heading, sortable_header_cell};
+use crate::pages::{
+    Page, format_pct, format_source, header_cell, page_heading, sortable_header_cell,
+};
 use crate::table_state::{SortSpec, TableId, TableState};
+use crate::timeseries::TimeSeriesKind;
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
 use std::cmp::Ordering;
@@ -32,13 +36,21 @@ impl Default for EtfsState {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EtfsAction {
+    OpenDetail,
+    Plot(PlotRequest),
+    Navigate(Page),
+    Feedback(String),
+}
+
 pub fn render(
     ui: &mut egui::Ui,
     funds: &[Fund],
     selected: &mut SelectedInstrument,
     state: &mut EtfsState,
-) -> bool {
-    let mut open_detail = false;
+) -> Option<EtfsAction> {
+    let mut action = None;
     egui::ScrollArea::vertical()
         .auto_shrink(false)
         .show(ui, |ui| {
@@ -53,13 +65,13 @@ pub fn render(
 
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    open_detail = funds_table(ui, funds, &visible_indices, selected, state);
+                    action = funds_table(ui, funds, &visible_indices, selected, state);
                 });
                 ui.separator();
                 ui.vertical(|ui| selected_fund_panel(ui, funds, selected));
             });
         });
-    open_detail
+    action
 }
 
 pub fn handle_keyboard(
@@ -143,8 +155,8 @@ fn funds_table(
     visible_indices: &[usize],
     selected: &mut SelectedInstrument,
     state: &mut EtfsState,
-) -> bool {
-    let mut open_detail = false;
+) -> Option<EtfsAction> {
+    let mut action = None;
     TableBuilder::new(ui)
         .id_salt("etfs_fund_table")
         .striped(true)
@@ -189,8 +201,59 @@ fn funds_table(
                         }
                         if response.double_clicked() {
                             select_fund(fund, selected, state, *index);
-                            open_detail = true;
+                            action = Some(EtfsAction::OpenDetail);
                         }
+                        response.context_menu(|ui| {
+                            if ui.button("Open").clicked() {
+                                select_fund(fund, selected, state, *index);
+                                action = Some(EtfsAction::OpenDetail);
+                                ui.close();
+                            }
+                            if ui.button("Plot Price").clicked() {
+                                select_fund(fund, selected, state, *index);
+                                if let Some(request) = plot_fund(fund, TimeSeriesKind::Price) {
+                                    action = Some(EtfsAction::Plot(request));
+                                }
+                                ui.close();
+                            }
+                            if ui.button("Plot NAV vs Price").clicked() {
+                                select_fund(fund, selected, state, *index);
+                                if let Some(request) = plot_fund(fund, TimeSeriesKind::Nav) {
+                                    action = Some(EtfsAction::Plot(
+                                        request.with_overlay(TimeSeriesKind::Price),
+                                    ));
+                                }
+                                ui.close();
+                            }
+                            if ui.button("View Holdings").clicked() {
+                                select_fund(fund, selected, state, *index);
+                                action = Some(EtfsAction::Navigate(Page::Holdings));
+                                ui.close();
+                            }
+                            if ui.button("View Documents").clicked() {
+                                select_fund(fund, selected, state, *index);
+                                action = Some(EtfsAction::Navigate(Page::Documents));
+                                ui.close();
+                            }
+                            if ui.button("Compare").clicked() {
+                                select_fund(fund, selected, state, *index);
+                                action = Some(EtfsAction::Navigate(Page::Compare));
+                                ui.close();
+                            }
+                            if ui.button("Show Source").clicked() {
+                                ui.copy_text(format_source(&fund.source));
+                                action = Some(EtfsAction::Feedback(format!(
+                                    "CMD: source {} {}",
+                                    listing_tickers(fund),
+                                    format_source(&fund.source)
+                                )));
+                                ui.close();
+                            }
+                            if ui.button("Copy Row Label").clicked() {
+                                ui.copy_text(format!("{} {}", listing_tickers(fund), fund.name));
+                                ui.close();
+                            }
+                        });
                     });
                     row.col(|ui| {
                         ui.label(&fund.name);
@@ -225,7 +288,7 @@ fn funds_table(
                 });
             }
         });
-    open_detail
+    action
 }
 
 fn visible_fund_indices(funds: &[Fund], state: &EtfsState) -> Vec<usize> {
@@ -367,4 +430,16 @@ fn first_listing_ticker(fund: &Fund) -> &str {
         .first()
         .map(|listing| listing.ticker.as_str())
         .unwrap_or("-")
+}
+
+fn plot_fund(fund: &Fund, kind: TimeSeriesKind) -> Option<PlotRequest> {
+    let listing = fund.listings.first()?;
+    Some(PlotRequest::new(
+        AnalysisSubject::FundListing {
+            fund_id: fund.id.clone(),
+            listing_id: listing.id.clone(),
+        },
+        kind,
+        format!("{} {}", listing.ticker, kind.as_str()),
+    ))
 }

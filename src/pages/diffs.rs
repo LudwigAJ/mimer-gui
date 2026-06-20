@@ -9,8 +9,8 @@ pub fn render(ui: &mut egui::Ui) {
     egui::ScrollArea::vertical()
         .auto_shrink(false)
         .show(ui, |ui| {
-            page_heading(ui, "Diffs");
-            ui.label("Mock 1-to-1 entity diffs for factsheets, holdings, and derived values.");
+            page_heading(ui, "Changes");
+            ui.label("Mock document/entity change review for factsheets, holdings, and derived values. Use Spreads for VUSA - JEPG style asset relationships.");
             ui.add_space(6.0);
 
             summary(ui, &diffs);

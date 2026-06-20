@@ -15,6 +15,7 @@ pub mod holdings;
 pub mod jobs;
 pub mod portfolio;
 pub mod settings;
+pub mod spreads;
 
 pub use crate::format::{
     fmt_decimal as format_number, fmt_money as format_money, fmt_percent as format_pct,
@@ -36,16 +37,18 @@ pub enum Page {
     Exposure,
     Alerts,
     Documents,
+    DocumentViewer,
     Jobs,
     Analytics,
     Curves,
     Compare,
+    Spreads,
     Diffs,
     Settings,
 }
 
 impl Page {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::Portfolio,
         Self::Etfs,
         Self::Hierarchy,
@@ -61,6 +64,7 @@ impl Page {
         Self::Analytics,
         Self::Curves,
         Self::Compare,
+        Self::Spreads,
         Self::Diffs,
         Self::Settings,
     ];
@@ -78,11 +82,13 @@ impl Page {
             Self::Exposure => "Exposure",
             Self::Alerts => "Alerts",
             Self::Documents => "Documents",
+            Self::DocumentViewer => "Document Viewer",
             Self::Jobs => "Jobs",
             Self::Analytics => "Analytics",
             Self::Curves => "Curves",
             Self::Compare => "Compare",
-            Self::Diffs => "Diffs",
+            Self::Spreads => "Spreads",
+            Self::Diffs => "Changes",
             Self::Settings => "Settings",
         }
     }

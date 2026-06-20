@@ -4,7 +4,7 @@ use crate::compute::portfolio::{PositionOverride, PositionOverrideField, apply_p
 use crate::domain::{AnalysisSubject, DataFreshness, PortfolioSummary, Position, Workspace};
 use crate::filter::any_contains_ci;
 use crate::pages::{
-    format_money, format_number, format_pct, format_signed_money, format_source, header_cell,
+    Page, format_money, format_number, format_pct, format_signed_money, format_source, header_cell,
     metric_cell, page_heading, sortable_header_cell,
 };
 use crate::table_state::{EditableCell, SortSpec, TableId, TableState};
@@ -40,6 +40,7 @@ pub enum PortfolioAction {
     ClearRowOverrides {
         listing_id: String,
     },
+    Navigate(Page),
     Feedback(String),
 }
 
@@ -381,6 +382,43 @@ fn positions_table(
                                     "CMD: explain {} market value in inspector/Analytics",
                                     position.ticker
                                 )));
+                                ui.close();
+                            }
+                            if ui.button("Edit Override").clicked() {
+                                state.table.edit.begin(
+                                    EditableCell::new(state.table.id, index, COL_PRICE),
+                                    format!("{:.2}", position.price),
+                                );
+                                state.edit_error = None;
+                                ui.close();
+                            }
+                            if ui
+                                .add_enabled(
+                                    row_has_override,
+                                    egui::Button::new("Clear Row Overrides"),
+                                )
+                                .clicked()
+                            {
+                                action = Some(PortfolioAction::ClearRowOverrides {
+                                    listing_id: position.listing_id.clone(),
+                                });
+                                ui.close();
+                            }
+                            if ui.button("Compare").clicked() {
+                                action = Some(PortfolioAction::Navigate(Page::Compare));
+                                ui.close();
+                            }
+                            if ui.button("Show Source").clicked() {
+                                ui.copy_text(format_source(&position.source));
+                                action = Some(PortfolioAction::Feedback(format!(
+                                    "CMD: source {} {}",
+                                    position.ticker,
+                                    format_source(&position.source)
+                                )));
+                                ui.close();
+                            }
+                            if ui.button("Copy Row Label").clicked() {
+                                ui.copy_text(format!("{} {}", position.ticker, position.name));
                                 ui.close();
                             }
                         });

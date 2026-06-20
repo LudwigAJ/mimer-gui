@@ -115,41 +115,53 @@ impl DashboardSnapshot {
     }
 
     pub fn selected_context_label(&self) -> String {
+        format!("Selected: {}", self.selected_subject_label())
+    }
+
+    pub fn selected_subject_label(&self) -> String {
         let Some(fund) = self.selected_fund() else {
-            return "Selected: -".to_owned();
+            return "-".to_owned();
         };
 
         if let Some(listing) = self.selected_listing() {
-            let position = self
-                .positions
-                .iter()
-                .find(|position| position.fund_id == fund.id && position.listing_id == listing.id);
-            let status = position
-                .map(|position| fmt_status(position.freshness.as_str()))
-                .unwrap_or_else(|| fmt_status(&fund.status));
-            let source = position
-                .map(|position| fmt_source(&position.source))
-                .unwrap_or_else(|| fmt_source(&listing.source));
-            format!(
-                "Selected: {} | {} | {} | {} | {} | {} | {}",
-                listing.ticker,
-                fund.name,
-                fund.isin,
-                listing.exchange,
-                listing.currency,
-                status,
-                source
-            )
-        } else {
-            format!(
-                "Selected: - | {} | {} | - | {} | {} | {}",
-                fund.name,
-                fund.isin,
-                fund.base_currency,
-                fmt_status(&fund.status),
-                fmt_source(&fund.source)
-            )
+            return listing.ticker.clone();
         }
+
+        if !fund.isin.trim().is_empty() {
+            fund.isin.clone()
+        } else if !fund.name.trim().is_empty() {
+            fund.name.clone()
+        } else {
+            "-".to_owned()
+        }
+    }
+
+    pub fn selected_subject_tooltip(&self) -> String {
+        let Some(fund) = self.selected_fund() else {
+            return "No selected subject".to_owned();
+        };
+
+        let listing = self.selected_listing();
+        let position = listing.and_then(|listing| {
+            self.positions
+                .iter()
+                .find(|position| position.fund_id == fund.id && position.listing_id == listing.id)
+        });
+        let status = position
+            .map(|position| fmt_status(position.freshness.as_str()))
+            .unwrap_or_else(|| fmt_status(&fund.status));
+        let source = position
+            .map(|position| fmt_source(&position.source))
+            .or_else(|| listing.map(|listing| fmt_source(&listing.source)))
+            .unwrap_or_else(|| fmt_source(&fund.source));
+        let listing_line = listing
+            .map(|listing| format!("Listing: {} / {}", listing.exchange, listing.currency))
+            .unwrap_or_else(|| format!("Fund base: {}", fund.base_currency));
+
+        format!(
+            "{}\nISIN: {}\n{}\nStatus: {}\nSource: {}",
+            fund.name, fund.isin, listing_line, status, source
+        )
     }
 
     #[allow(dead_code)]
@@ -164,5 +176,112 @@ impl DashboardSnapshot {
 
     pub fn find_fund_by_id(&self, fund_id: &str) -> Option<&Fund> {
         self.funds.iter().find(|fund| fund.id == fund_id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::{AnalysisSubject, InvestableKind};
+
+    #[test]
+    fn selected_subject_prefers_listing_ticker() {
+        let snapshot = selected_test_snapshot(Some("listing-vusa".to_owned()));
+
+        assert_eq!(snapshot.selected_subject_label(), "VUSA");
+        assert!(
+            snapshot
+                .selected_subject_tooltip()
+                .contains("Listing: XLON / GBP")
+        );
+    }
+
+    #[test]
+    fn selected_subject_falls_back_to_isin_for_fund_selection() {
+        let snapshot = selected_test_snapshot(None);
+
+        assert_eq!(snapshot.selected_subject_label(), "IE00B3XXRP09");
+        assert!(snapshot.selected_subject_tooltip().contains("Vanguard"));
+    }
+
+    fn selected_test_snapshot(listing_id: Option<String>) -> DashboardSnapshot {
+        let fund = Fund {
+            id: "fund-vusa".to_owned(),
+            name: "Vanguard S&P 500 UCITS ETF".to_owned(),
+            provider: "Vanguard".to_owned(),
+            isin: "IE00B3XXRP09".to_owned(),
+            strategy: "US equity".to_owned(),
+            domicile: "Ireland".to_owned(),
+            base_currency: "USD".to_owned(),
+            distribution_policy: "Distributing".to_owned(),
+            ocf_ter_pct: 0.07,
+            distribution_frequency: "Quarterly".to_owned(),
+            replication: "Physical".to_owned(),
+            status: "Active".to_owned(),
+            last_refreshed: "2026-06-20".to_owned(),
+            source: "seed".to_owned(),
+            listings: vec![FundListing {
+                id: "listing-vusa".to_owned(),
+                fund_id: "fund-vusa".to_owned(),
+                ticker: "VUSA".to_owned(),
+                exchange: "XLON".to_owned(),
+                currency: "GBP".to_owned(),
+                venue_name: "London Stock Exchange".to_owned(),
+                currency_unit: "GBp".to_owned(),
+                figi: None,
+                sedol: None,
+                last_price: 92.18,
+                last_price_date: "2026-06-20".to_owned(),
+                status: "Active".to_owned(),
+                source: "seed".to_owned(),
+            }],
+        };
+
+        DashboardSnapshot {
+            workspace: Workspace {
+                id: "workspace-main".to_owned(),
+                name: "Main Portfolio".to_owned(),
+                base_currency: "GBP".to_owned(),
+            },
+            workspaces: Vec::new(),
+            portfolio_summary: PortfolioSummary {
+                total_value: 0.0,
+                daily_change: 0.0,
+                unrealised_gain_loss: 0.0,
+                trailing_12m_income: 0.0,
+                projected_annual_income: 0.0,
+                base_currency: "GBP".to_owned(),
+                position_count: 0,
+                stale_warning_count: 0,
+            },
+            positions: Vec::new(),
+            funds: vec![fund],
+            distributions: Vec::new(),
+            holdings: Vec::new(),
+            exposures: ExposureBreakdown {
+                countries: Vec::new(),
+                sectors: Vec::new(),
+                currencies: Vec::new(),
+                top_holdings: Vec::new(),
+            },
+            alerts: Vec::new(),
+            documents: Vec::new(),
+            scheduled_jobs: Vec::new(),
+            job_runs: Vec::new(),
+            portfolio_tree: InvestableNode::new(
+                "root",
+                AnalysisSubject::WorkspacePortfolio("workspace-main".to_owned()),
+                "Main Portfolio",
+                InvestableKind::Portfolio,
+            ),
+            time_series: Vec::new(),
+            selected: SelectedInstrument {
+                fund_id: Some("fund-vusa".to_owned()),
+                listing_id,
+            },
+            last_refresh_at: "2026-06-20".to_owned(),
+            data_mode: DataMode::Mock,
+            data_status: RefreshStatus::Fresh,
+        }
     }
 }

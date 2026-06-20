@@ -1,27 +1,60 @@
 use crate::api::types::{ApiConfig, AuthMode};
 use crate::domain::Workspace;
 use crate::pages::page_heading;
+use crate::source::SourcePolicy;
 use crate::ui_state::LayoutState;
 use eframe::egui;
 
 #[derive(Clone, Debug)]
 pub struct SettingsState {
     pub api_config: ApiConfig,
+    pub pending_api_config: ApiConfig,
     pub base_currency: String,
+    pub pending_base_currency: String,
     pub refresh_interval_minutes: u32,
+    pub pending_refresh_interval_minutes: u32,
     pub density: DensityPreference,
     pub theme: ThemePreference,
+    pub source_policy: SourcePolicy,
 }
 
 impl Default for SettingsState {
     fn default() -> Self {
+        let api_config = ApiConfig::default();
         Self {
-            api_config: ApiConfig::default(),
+            api_config: api_config.clone(),
+            pending_api_config: api_config,
             base_currency: "GBP".to_owned(),
+            pending_base_currency: "GBP".to_owned(),
             refresh_interval_minutes: 15,
+            pending_refresh_interval_minutes: 15,
             density: DensityPreference::Compact,
             theme: ThemePreference::System,
+            source_policy: SourcePolicy::Canonical,
         }
+    }
+}
+
+impl SettingsState {
+    pub fn apply_pending(&mut self) {
+        self.api_config = self.pending_api_config.clone();
+        self.base_currency.clone_from(&self.pending_base_currency);
+        self.refresh_interval_minutes = self.pending_refresh_interval_minutes;
+    }
+
+    pub fn revert_pending(&mut self) {
+        self.pending_api_config = self.api_config.clone();
+        self.pending_base_currency.clone_from(&self.base_currency);
+        self.pending_refresh_interval_minutes = self.refresh_interval_minutes;
+    }
+
+    pub fn has_pending_changes(&self) -> bool {
+        self.api_config.base_url != self.pending_api_config.base_url
+            || self.api_config.auth_mode != self.pending_api_config.auth_mode
+            || self.api_config.workspace_header_value
+                != self.pending_api_config.workspace_header_value
+            || self.base_currency != self.pending_base_currency
+            || self.refresh_interval_minutes != self.pending_refresh_interval_minutes
     }
 }
 
@@ -78,18 +111,28 @@ impl ThemePreference {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SettingsAction {
+    ThemeChanged(ThemePreference),
+    DensityChanged(DensityPreference),
+    SourcePolicyChanged(SourcePolicy),
+    PendingApplied,
+    PendingReverted,
+}
+
 pub fn render(
     ui: &mut egui::Ui,
     state: &mut SettingsState,
     layout: &mut LayoutState,
     workspaces: &[Workspace],
     selected_workspace_id: &mut String,
-) {
+) -> Option<SettingsAction> {
+    let mut action = None;
     egui::ScrollArea::vertical()
         .auto_shrink(false)
         .show(ui, |ui| {
             page_heading(ui, "Settings");
-            ui.label("Placeholders only; no real secrets are stored or used.");
+            ui.label("Mock/local settings. Theme, density, and source policy apply immediately; API-like fields are pending until Apply.");
             ui.add_space(6.0);
 
             egui::Grid::new("settings_grid")
@@ -111,20 +154,20 @@ pub fn render(
                     ui.end_row();
 
                     ui.label("Base currency");
-                    ui.text_edit_singleline(&mut state.base_currency);
+                    ui.text_edit_singleline(&mut state.pending_base_currency);
                     ui.end_row();
 
                     ui.label("API base URL");
-                    ui.text_edit_singleline(&mut state.api_config.base_url);
+                    ui.text_edit_singleline(&mut state.pending_api_config.base_url);
                     ui.end_row();
 
                     ui.label("Auth mode");
                     egui::ComboBox::from_id_salt("settings_auth_mode_select")
-                        .selected_text(state.api_config.auth_mode.as_str())
+                        .selected_text(state.pending_api_config.auth_mode.as_str())
                         .show_ui(ui, |ui| {
                             for auth_mode in AuthMode::ALL {
                                 ui.selectable_value(
-                                    &mut state.api_config.auth_mode,
+                                    &mut state.pending_api_config.auth_mode,
                                     auth_mode,
                                     auth_mode.as_str(),
                                 );
@@ -133,16 +176,15 @@ pub fn render(
                     ui.end_row();
 
                     ui.label("Workspace ID/header value");
-                    ui.text_edit_singleline(&mut state.api_config.workspace_header_value);
+                    ui.text_edit_singleline(&mut state.pending_api_config.workspace_header_value);
                     ui.end_row();
 
                     ui.label("Refresh interval (minutes)");
-                    ui.add(
-                        egui::DragValue::new(&mut state.refresh_interval_minutes).range(1..=1440),
-                    );
+                    ui.add(egui::DragValue::new(&mut state.pending_refresh_interval_minutes).range(1..=1440));
                     ui.end_row();
 
                     ui.label("Theme preference");
+                    let previous_theme = state.theme;
                     egui::ComboBox::from_id_salt("settings_theme_select")
                         .selected_text(state.theme.as_str())
                         .show_ui(ui, |ui| {
@@ -150,9 +192,13 @@ pub fn render(
                                 ui.selectable_value(&mut state.theme, theme, theme.as_str());
                             }
                         });
+                    if state.theme != previous_theme {
+                        action = Some(SettingsAction::ThemeChanged(state.theme));
+                    }
                     ui.end_row();
 
                     ui.label("Density preference");
+                    let previous_density = state.density;
                     egui::ComboBox::from_id_salt("settings_density_select")
                         .selected_text(state.density.as_str())
                         .show_ui(ui, |ui| {
@@ -160,6 +206,29 @@ pub fn render(
                                 ui.selectable_value(&mut state.density, density, density.as_str());
                             }
                         });
+                    if state.density != previous_density {
+                        action = Some(SettingsAction::DensityChanged(state.density));
+                    }
+                    ui.end_row();
+
+                    ui.label("Default source policy");
+                    let previous_policy = state.source_policy.clone();
+                    egui::ComboBox::from_id_salt("settings_source_policy_select")
+                        .selected_text(state.source_policy.label())
+                        .show_ui(ui, |ui| {
+                            for policy in SourcePolicy::PRESETS {
+                                ui.selectable_value(
+                                    &mut state.source_policy,
+                                    policy.clone(),
+                                    policy.label(),
+                                );
+                            }
+                        });
+                    if state.source_policy != previous_policy {
+                        action = Some(SettingsAction::SourcePolicyChanged(
+                            state.source_policy.clone(),
+                        ));
+                    }
                     ui.end_row();
 
                     ui.label("Show left navigation");
@@ -178,6 +247,33 @@ pub fn render(
                     ui.checkbox(&mut layout.show_status_bar, "");
                     ui.end_row();
                 });
+
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                let dirty = state.has_pending_changes();
+                if ui
+                    .add_enabled(dirty, egui::Button::new("Apply pending fields"))
+                    .clicked()
+                    || (dirty
+                        && ui.ctx().text_edit_focused()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter)))
+                {
+                    state.apply_pending();
+                    action = Some(SettingsAction::PendingApplied);
+                }
+                if ui
+                    .add_enabled(dirty, egui::Button::new("Revert pending fields"))
+                    .clicked()
+                {
+                    state.revert_pending();
+                    action = Some(SettingsAction::PendingReverted);
+                }
+                if dirty {
+                    ui.monospace("PENDING");
+                } else {
+                    ui.monospace("SAVED");
+                }
+            });
 
             ui.add_space(8.0);
             ui.label(egui::RichText::new("Data status legend").strong());
@@ -204,6 +300,7 @@ pub fn render(
                     }
                 });
         });
+    action
 }
 
 fn workspace_label(workspaces: &[Workspace], selected_workspace_id: &str) -> String {
@@ -212,4 +309,35 @@ fn workspace_label(workspaces: &[Workspace], selected_workspace_id: &str) -> Str
         .find(|workspace| workspace.id == selected_workspace_id)
         .map(|workspace| workspace.name.clone())
         .unwrap_or_else(|| "No workspace".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_settings_apply_to_active_values() {
+        let mut state = SettingsState::default();
+        state.pending_api_config.base_url = "http://localhost:9999".to_owned();
+        state.pending_base_currency = "USD".to_owned();
+
+        assert!(state.has_pending_changes());
+
+        state.apply_pending();
+
+        assert_eq!(state.api_config.base_url, "http://localhost:9999");
+        assert_eq!(state.base_currency, "USD");
+        assert!(!state.has_pending_changes());
+    }
+
+    #[test]
+    fn pending_settings_revert_to_active_values() {
+        let mut state = SettingsState::default();
+        state.pending_api_config.base_url = "http://localhost:9999".to_owned();
+
+        state.revert_pending();
+
+        assert_eq!(state.pending_api_config.base_url, state.api_config.base_url);
+        assert!(!state.has_pending_changes());
+    }
 }

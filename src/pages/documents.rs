@@ -4,10 +4,18 @@ use crate::domain::{DocumentSnapshot, Fund};
 use crate::filter::any_contains_ci;
 use crate::format::{fmt_date_str, fmt_status};
 use crate::pages::format_source;
-use crate::pages::{header_cell, page_heading};
-use crate::table_state::{TableId, TableState};
+use crate::pages::{header_cell, page_heading, sortable_header_cell};
+use crate::table_state::{SortSpec, TableId, TableState};
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
+use std::cmp::Ordering;
+
+const COL_TICKER: &str = "ticker";
+const COL_TYPE: &str = "document_type";
+const COL_DATE: &str = "latest_date";
+const COL_STATUS: &str = "status";
+const COL_SOURCE: &str = "source";
+const COL_CHECKED: &str = "last_checked";
 
 #[derive(Clone, Debug)]
 pub struct DocumentsState {
@@ -22,32 +30,174 @@ impl Default for DocumentsState {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DocumentsAction {
+    OpenDocument {
+        fund_id: String,
+        ticker: String,
+        document_type: String,
+    },
+    Back,
+    ShowChanges,
+    Feedback(String),
+}
+
 pub fn render(
     ui: &mut egui::Ui,
     documents: &[DocumentSnapshot],
     funds: &[Fund],
     selected: &mut SelectedInstrument,
     state: &mut DocumentsState,
-) -> bool {
-    let mut open_diff = false;
+) -> Option<DocumentsAction> {
+    let mut action = None;
     egui::ScrollArea::vertical()
         .auto_shrink(false)
         .show(ui, |ui| {
             page_heading(ui, "Documents");
-            ui.label("Document snapshot metadata and change placeholders.");
+            ui.label("Document snapshot metadata. Double-click a row to open the in-app viewer; Changes is the document/entity diff workflow.");
             ui.add_space(6.0);
             filters(ui, state);
             ui.add_space(4.0);
 
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    open_diff = documents_table(ui, documents, funds, selected, state);
+                    action = documents_table(ui, documents, funds, selected, state);
                 });
                 ui.separator();
                 ui.vertical(|ui| document_diff_panel(ui, documents, state));
             });
         });
-    open_diff
+    action
+}
+
+pub fn render_viewer(
+    ui: &mut egui::Ui,
+    documents: &[DocumentSnapshot],
+    funds: &[Fund],
+    state: &mut DocumentsState,
+) -> Option<DocumentsAction> {
+    let mut action = None;
+    egui::ScrollArea::vertical()
+        .auto_shrink(false)
+        .show(ui, |ui| {
+            let Some(document) = selected_document(documents, state) else {
+                page_heading(ui, "Document Viewer");
+                ui.label("No document selected. Go to Documents and double-click a row.");
+                return;
+            };
+            let fund = funds.iter().find(|fund| fund.id == document.fund_id);
+            let uri = document_mock_uri(document);
+
+            page_heading(
+                ui,
+                &format!(
+                    "Document Viewer | {} | {} | {}",
+                    document.ticker, document.document_type, document.latest_date
+                ),
+            );
+
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Back").clicked() {
+                    action = Some(DocumentsAction::Back);
+                }
+                if ui.button("Open Metadata").clicked() {
+                    action = Some(DocumentsAction::Feedback(format!(
+                        "CMD: metadata {} {}",
+                        document.ticker, document.document_type
+                    )));
+                }
+                if ui.button("Show Changes").clicked() {
+                    action = Some(DocumentsAction::ShowChanges);
+                }
+                if ui.button("Copy URL/path").clicked() {
+                    ui.copy_text(uri.clone());
+                    action = Some(DocumentsAction::Feedback(format!("CMD: copied {uri}")));
+                }
+                if ui
+                    .button("Open external")
+                    .on_hover_text("Secondary placeholder action")
+                    .clicked()
+                {
+                    action = Some(DocumentsAction::Feedback(
+                        "MOCK external document open is not wired".to_owned(),
+                    ));
+                }
+            });
+
+            ui.add_space(8.0);
+            TableBuilder::new(ui)
+                .id_salt("document_viewer_metadata")
+                .striped(true)
+                .resizable(true)
+                .max_scroll_height(180.0)
+                .column(Column::initial(160.0).at_least(120.0))
+                .column(Column::remainder().at_least(260.0).clip(true))
+                .header(18.0, |mut header| {
+                    header.col(|ui| header_cell(ui, "Field"));
+                    header.col(|ui| header_cell(ui, "Value"));
+                })
+                .body(|mut body| {
+                    for (field, value) in document_metadata_rows(document, fund) {
+                        body.row(20.0, |mut row| {
+                            row.col(|ui| {
+                                ui.label(field);
+                            });
+                            row.col(|ui| {
+                                ui.monospace(value);
+                            });
+                        });
+                    }
+                });
+
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new("Extracted fields").strong());
+            TableBuilder::new(ui)
+                .id_salt("document_viewer_extracted_fields")
+                .striped(true)
+                .resizable(true)
+                .max_scroll_height(128.0)
+                .column(Column::initial(180.0).at_least(120.0))
+                .column(Column::initial(180.0).at_least(120.0))
+                .column(Column::remainder().at_least(180.0))
+                .header(18.0, |mut header| {
+                    for label in ["Field", "Mock value", "Source"] {
+                        header.col(|ui| header_cell(ui, label));
+                    }
+                })
+                .body(|mut body| {
+                    for (field, value) in [
+                        ("factsheet date", document.latest_date.as_str()),
+                        ("document status", document.status.as_str()),
+                        ("hash/change", document.content_hash_change.as_str()),
+                    ] {
+                        body.row(20.0, |mut row| {
+                            row.col(|ui| {
+                                ui.label(field);
+                            });
+                            row.col(|ui| {
+                                ui.monospace(value);
+                            });
+                            row.col(|ui| {
+                                ui.monospace(format_source(&document.source));
+                            });
+                        });
+                    }
+                });
+
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new("Preview").strong());
+            ui.group(|ui| {
+                ui.set_min_height(220.0);
+                ui.set_min_width(ui.available_width());
+                ui.centered_and_justified(|ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.monospace("PDF preview not implemented");
+                        ui.label("Future: render PDF/document pages here inside Mimer.");
+                    });
+                });
+            });
+        });
+    action
 }
 
 pub fn handle_keyboard(
@@ -111,10 +261,10 @@ fn documents_table(
     funds: &[Fund],
     selected: &mut SelectedInstrument,
     state: &mut DocumentsState,
-) -> bool {
+) -> Option<DocumentsAction> {
     let filtered_documents = visible_document_indices(documents, state);
     state.table.selection.retain_visible(&filtered_documents);
-    let mut open_diff = false;
+    let mut action = None;
 
     ui.label(
         egui::RichText::new(format!(
@@ -138,21 +288,18 @@ fn documents_table(
         .column(Column::initial(118.0).at_least(90.0))
         .column(Column::remainder().at_least(130.0))
         .header(18.0, |mut header| {
-            for label in [
-                "ETF",
-                "Document type",
-                "Latest date",
-                "Status",
-                "Hash/change",
-                "Source",
-                "Last checked",
-            ] {
-                header.col(|ui| header_cell(ui, label));
-            }
+            header.col(|ui| sortable_header_cell(ui, &mut state.table, COL_TICKER, "ETF"));
+            header.col(|ui| sortable_header_cell(ui, &mut state.table, COL_TYPE, "Document type"));
+            header.col(|ui| sortable_header_cell(ui, &mut state.table, COL_DATE, "Latest date"));
+            header.col(|ui| sortable_header_cell(ui, &mut state.table, COL_STATUS, "Status"));
+            header.col(|ui| header_cell(ui, "Hash/change"));
+            header.col(|ui| sortable_header_cell(ui, &mut state.table, COL_SOURCE, "Source"));
+            header
+                .col(|ui| sortable_header_cell(ui, &mut state.table, COL_CHECKED, "Last checked"));
         })
         .body(|mut body| {
             for index in filtered_documents {
-                let document = &documents[index];
+                let document = documents[index].clone();
                 body.row(20.0, |mut row| {
                     row.col(|ui| {
                         let is_selected = state.table.selection.is_selected(index)
@@ -162,13 +309,37 @@ fn documents_table(
                             .on_hover_text(format!("fund_id: {}", document.fund_id));
                         if response.clicked() {
                             state.table.select(index);
-                            select_fund_or_listing(funds, document, selected);
+                            select_fund_or_listing(funds, &document, selected);
                         }
                         if response.double_clicked() {
                             state.table.select(index);
-                            select_fund_or_listing(funds, document, selected);
-                            open_diff = true;
+                            select_fund_or_listing(funds, &document, selected);
+                            action = Some(open_document_action(&document));
                         }
+                        response.context_menu(|ui| {
+                            if ui.button("Open Document").clicked() {
+                                action = Some(open_document_action(&document));
+                                ui.close();
+                            }
+                            if ui.button("Show Metadata").clicked() {
+                                action = Some(DocumentsAction::Feedback(format!(
+                                    "CMD: metadata {} {}",
+                                    document.ticker, document.document_type
+                                )));
+                                ui.close();
+                            }
+                            if ui.button("Show Changes").clicked() {
+                                action = Some(DocumentsAction::ShowChanges);
+                                ui.close();
+                            }
+                            if ui.button("Copy URL/path").clicked() {
+                                let uri = document_mock_uri(&document);
+                                ui.copy_text(uri.clone());
+                                action =
+                                    Some(DocumentsAction::Feedback(format!("CMD: copied {uri}")));
+                                ui.close();
+                            }
+                        });
                     });
                     row.col(|ui| {
                         ui.label(&document.document_type);
@@ -191,16 +362,50 @@ fn documents_table(
                 });
             }
         });
-    open_diff
+    action
 }
 
 fn visible_document_indices(documents: &[DocumentSnapshot], state: &DocumentsState) -> Vec<usize> {
-    documents
+    let mut indices = documents
         .iter()
         .enumerate()
         .filter(|(_, document)| document_matches(document, &state.table.filter))
         .map(|(index, _)| index)
-        .collect()
+        .collect::<Vec<_>>();
+    sort_document_indices(documents, &mut indices, state.table.sort.as_ref());
+    indices
+}
+
+fn sort_document_indices(
+    documents: &[DocumentSnapshot],
+    indices: &mut [usize],
+    sort: Option<&SortSpec>,
+) {
+    let Some(sort) = sort else {
+        return;
+    };
+
+    indices.sort_by(|left, right| {
+        sort.direction
+            .apply(compare_documents(
+                &documents[*left],
+                &documents[*right],
+                &sort.column,
+            ))
+            .then_with(|| documents[*left].ticker.cmp(&documents[*right].ticker))
+    });
+}
+
+fn compare_documents(left: &DocumentSnapshot, right: &DocumentSnapshot, column: &str) -> Ordering {
+    match column {
+        COL_TICKER => left.ticker.cmp(&right.ticker),
+        COL_TYPE => left.document_type.cmp(&right.document_type),
+        COL_DATE => left.latest_date.cmp(&right.latest_date),
+        COL_STATUS => left.status.cmp(&right.status),
+        COL_SOURCE => left.source.cmp(&right.source),
+        COL_CHECKED => left.last_checked.cmp(&right.last_checked),
+        _ => Ordering::Equal,
+    }
 }
 
 fn document_matches(document: &DocumentSnapshot, filter: &str) -> bool {
@@ -220,8 +425,8 @@ fn document_matches(document: &DocumentSnapshot, filter: &str) -> bool {
 
 fn document_diff_panel(ui: &mut egui::Ui, documents: &[DocumentSnapshot], state: &DocumentsState) {
     ui.set_min_width(300.0);
-    ui.label(egui::RichText::new("Change review").strong());
-    ui.label(egui::RichText::new("Mock 1-to-1 document/entity diffs.").weak());
+    ui.label(egui::RichText::new("Changes preview").strong());
+    ui.label(egui::RichText::new("Mock document/entity changes. Spreads are separate.").weak());
 
     if let Some(document) = state
         .table
@@ -258,6 +463,58 @@ fn document_diff_panel(ui: &mut egui::Ui, documents: &[DocumentSnapshot], state:
     }
 }
 
+fn selected_document<'a>(
+    documents: &'a [DocumentSnapshot],
+    state: &DocumentsState,
+) -> Option<&'a DocumentSnapshot> {
+    state
+        .table
+        .selected_index()
+        .and_then(|index| documents.get(index))
+}
+
+fn open_document_action(document: &DocumentSnapshot) -> DocumentsAction {
+    DocumentsAction::OpenDocument {
+        fund_id: document.fund_id.clone(),
+        ticker: document.ticker.clone(),
+        document_type: document.document_type.clone(),
+    }
+}
+
+fn document_mock_uri(document: &DocumentSnapshot) -> String {
+    format!(
+        "mock://documents/{}/{}/{}",
+        document.ticker, document.document_type, document.latest_date
+    )
+}
+
+fn document_metadata_rows(
+    document: &DocumentSnapshot,
+    fund: Option<&Fund>,
+) -> Vec<(&'static str, String)> {
+    vec![
+        ("Title/type", document.document_type.clone()),
+        ("Fund/ticker", document.ticker.clone()),
+        (
+            "Fund name",
+            fund.map(|fund| fund.name.clone())
+                .unwrap_or_else(|| document.fund_id.clone()),
+        ),
+        (
+            "Document date",
+            fmt_date_str(&document.latest_date).to_owned(),
+        ),
+        ("Source", format_source(&document.source)),
+        ("Status", fmt_status(&document.status)),
+        ("URL/path", document_mock_uri(document)),
+        ("Content hash/change", document.content_hash_change.clone()),
+        (
+            "Last checked",
+            fmt_date_str(&document.last_checked).to_owned(),
+        ),
+    ]
+}
+
 fn select_fund_or_listing(
     funds: &[Fund],
     document: &DocumentSnapshot,
@@ -277,5 +534,45 @@ fn select_fund_or_listing(
         selected.select_listing(fund.id.clone(), listing.id.clone());
     } else {
         selected.select_fund(fund.id.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn document(ticker: &str, latest_date: &str, source: &str) -> DocumentSnapshot {
+        DocumentSnapshot {
+            fund_id: format!("fund-{ticker}"),
+            ticker: ticker.to_owned(),
+            document_type: "factsheet".to_owned(),
+            latest_date: latest_date.to_owned(),
+            status: "Current".to_owned(),
+            content_hash_change: "unchanged".to_owned(),
+            source: source.to_owned(),
+            last_checked: latest_date.to_owned(),
+        }
+    }
+
+    #[test]
+    fn sorts_documents_by_date_desc() {
+        let documents = vec![
+            document("VUSA", "2026-05-31", "issuer"),
+            document("ISF", "2026-06-20", "issuer"),
+        ];
+        let mut state = DocumentsState::default();
+        state.table.toggle_sort(COL_DATE);
+        state.table.toggle_sort(COL_DATE);
+
+        let indices = visible_document_indices(&documents, &state);
+
+        assert_eq!(indices, vec![1, 0]);
+    }
+
+    #[test]
+    fn document_viewer_uri_is_stable() {
+        let uri = document_mock_uri(&document("VUSA", "2026-05-31", "issuer"));
+
+        assert_eq!(uri, "mock://documents/VUSA/factsheet/2026-05-31");
     }
 }

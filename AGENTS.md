@@ -25,9 +25,20 @@ This is a Rust `egui`/`eframe` GUI project. Keep the interface dense, practical,
 - Do not connect directly to Postgres from the GUI.
 - Do not add auth, WebSockets, or async runtimes unless the task explicitly requires it.
 - Prefer `egui_extras::TableBuilder` for dense tables when available.
+- Prefer tables for scan/sort/select row-and-column data. Use label/cell blocks only for true summaries, short status panels, and form-like settings.
 - Avoid glossy SaaS styling, animation, gradients, decorative cards, and large padding.
 - Preserve the workstation shell: menu bar, command/search, context strip, module rail, main work area, optional inspector, and status bar.
+- Keep command/search roomy. Put mode, API, freshness, source policy, and other operational status in the status bar instead of duplicating them in the header.
 - Keep status/source/provenance visible for financial data. Prefer compact tags such as `FRESH`, `STALE`, `MOCK`, `SEED`, `SRC: issuer`, and `SRC: mock`.
+- Keep selected context concise in the strip, preferring ticker, then ISIN, then short label. Full selected-subject detail belongs in hover text and/or the inspector.
+- Theme and density changes must visibly apply to the egui `Context`; avoid settings controls that appear to change but do nothing.
+- Keep global settings/state and per-view state separable for future tabs. Per-view state includes page, navigation, selection, active plot, filters/sorts, and table namespace.
+- Do not confuse change/diff history with 1-to-1 spreads. Use `Changes` for document/entity changes and `Spreads` for left-minus-right asset or portfolio relationships.
+- Support source selection/fallback without hiding provenance. If a chosen source is unavailable, fall back visibly to the canonical/default source.
+- Most relevant tables should be sortable with clear asc/desc indicators and stable text/numeric/date-like ordering.
+- Avoid brittle hard-coded widths/heights. Prefer `available_width`, `available_size`, remainder table columns, flexible central-panel layouts, and clean wrapping.
+- Document rows should open an in-app viewer on double-click. External viewers are secondary actions only.
+- Important rows should have context menus or compact equivalent row actions, especially Portfolio, ETFs/Funds, Documents, and Jobs.
 - Command/search should remain useful for power users; extend it with simple mock commands before adding heavyweight UI.
 - Keep command parsing and command history testable outside egui rendering.
 - Keep table filters simple and page-local unless a reusable abstraction emerges naturally.

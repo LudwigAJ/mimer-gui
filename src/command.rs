@@ -2,7 +2,7 @@ use crate::domain::{AnalysisSubject, Fund, FundListing};
 use crate::pages::Page;
 use crate::timeseries::TimeSeriesKind;
 
-pub const COMMAND_SUGGESTIONS: &str = "Try: VUSA | plot VUSA | plot VUSA vs ISF | overlay ISF | compare VUSA ISF | show overrides | diagnostics | back";
+pub const COMMAND_SUGGESTIONS: &str = "Try: VUSA | plot VUSA | plot VUSA vs ISF | spread VUSA JEPG | plot spread VUSA JEPG | open document | diagnostics | back";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommandAction {
@@ -14,6 +14,11 @@ pub enum CommandAction {
     Compare {
         left_fund_id: String,
         right_fund_id: String,
+    },
+    Spread {
+        left_fund_id: String,
+        right_fund_id: String,
+        plot: bool,
     },
     Diff {
         fund_id: Option<String>,
@@ -59,6 +64,7 @@ pub enum CommandAction {
     ToggleContext,
     ToggleStatus,
     OpenSelected,
+    OpenDocument,
     NoMatch(String),
     Empty,
 }
@@ -75,6 +81,11 @@ pub enum CommandOutcome {
     Compare {
         left: String,
         right: String,
+    },
+    Spread {
+        left: String,
+        right: String,
+        plot: bool,
     },
     Diff(String),
     Plot(String),
@@ -96,6 +107,13 @@ impl CommandOutcome {
             Self::SelectedInstrument { ticker, .. } => format!("CMD: selected {ticker}"),
             Self::AddInstrument(symbol) => format!("CMD: add {symbol}"),
             Self::Compare { left, right } => format!("CMD: compare {left} {right}"),
+            Self::Spread { left, right, plot } => {
+                if *plot {
+                    format!("CMD: plot spread {left} - {right}")
+                } else {
+                    format!("CMD: spread {left} - {right}")
+                }
+            }
             Self::Diff(topic) => format!("CMD: diff {topic}"),
             Self::Plot(label) => format!("CMD: plot {label}"),
             Self::RunJob(job_name) => format!("CMD: mock run {job_name}"),
@@ -198,6 +216,7 @@ pub fn match_command(input: &str, funds: &[Fund]) -> CommandAction {
         "toggle context" | "toggle context strip" => return CommandAction::ToggleContext,
         "toggle status" | "toggle status bar" => return CommandAction::ToggleStatus,
         "open selected" | "details" | "detail" => return CommandAction::OpenSelected,
+        "open document" | "open selected document" => return CommandAction::OpenDocument,
         "plot selected" | "chart selected" => {
             return CommandAction::PlotSelected {
                 series_kind: TimeSeriesKind::Price,
@@ -234,6 +253,10 @@ pub fn match_command(input: &str, funds: &[Fund]) -> CommandAction {
 
     if let Some(rest) = normalized.strip_prefix("compare ") {
         return match_compare(raw, rest, funds);
+    }
+
+    if let Some(rest) = normalized.strip_prefix("spread ") {
+        return match_spread(raw, rest, funds, false);
     }
 
     if let Some(rest) = normalized
@@ -274,6 +297,10 @@ pub fn match_command(input: &str, funds: &[Fund]) -> CommandAction {
         return CommandAction::AddInstrument(symbol.to_ascii_uppercase());
     }
 
+    if let Some((left, right)) = normalized.split_once(" - ") {
+        return match_spread_pair(raw, left, right, funds, false);
+    }
+
     if let Some((fund, listing)) = match_instrument(query, funds) {
         return select_action(fund, listing);
     }
@@ -309,6 +336,10 @@ fn match_plot(raw: &str, rest: &str, funds: &[Fund]) -> CommandAction {
         return CommandAction::PlotPortfolio {
             series_kind: TimeSeriesKind::PortfolioValue,
         };
+    }
+
+    if let Some(rest) = rest.strip_prefix("spread ") {
+        return match_spread(raw, rest, funds, true);
     }
 
     if let Some(action) = match_plot_comparison(raw, rest, funds) {
@@ -407,6 +438,35 @@ fn match_compare(raw: &str, rest: &str, funds: &[Fund]) -> CommandAction {
     }
 }
 
+fn match_spread(raw: &str, rest: &str, funds: &[Fund], plot: bool) -> CommandAction {
+    let symbols = rest.split_whitespace().collect::<Vec<_>>();
+    let [left, right, ..] = symbols.as_slice() else {
+        return CommandAction::NoMatch(raw.to_owned());
+    };
+    match_spread_pair(raw, left, right, funds, plot)
+}
+
+fn match_spread_pair(
+    raw: &str,
+    left: &str,
+    right: &str,
+    funds: &[Fund],
+    plot: bool,
+) -> CommandAction {
+    let Some((left_fund, _)) = match_instrument(left.trim(), funds) else {
+        return CommandAction::NoMatch(raw.to_owned());
+    };
+    let Some((right_fund, _)) = match_instrument(right.trim(), funds) else {
+        return CommandAction::NoMatch(raw.to_owned());
+    };
+
+    CommandAction::Spread {
+        left_fund_id: left_fund.id.clone(),
+        right_fund_id: right_fund.id.clone(),
+        plot,
+    }
+}
+
 fn match_diff(rest: &str, funds: &[Fund]) -> CommandAction {
     let mut parts = rest.split_whitespace();
     let first = parts.next();
@@ -462,7 +522,8 @@ fn match_page_alias(query: &str) -> Option<Page> {
         "analytics" | "analysis" => Some(Page::Analytics),
         "curve" | "curves" => Some(Page::Curves),
         "compare" => Some(Page::Compare),
-        "diff" | "diffs" => Some(Page::Diffs),
+        "spread" | "spreads" | "relative" => Some(Page::Spreads),
+        "diff" | "diffs" | "change" | "changes" => Some(Page::Diffs),
         "settings" | "prefs" => Some(Page::Settings),
         _ => None,
     }
@@ -520,6 +581,51 @@ mod tests {
     use super::*;
     use crate::domain::FundListing;
 
+    fn test_funds() -> Vec<Fund> {
+        vec![
+            test_fund("fund-vusa", "Vanguard S&P 500 UCITS ETF", "VUSA"),
+            test_fund(
+                "fund-jepg",
+                "JPMorgan Global Equity Premium Income ETF",
+                "JEPG",
+            ),
+        ]
+    }
+
+    fn test_fund(id: &str, name: &str, ticker: &str) -> Fund {
+        Fund {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            provider: "Provider".to_owned(),
+            isin: format!("ISIN-{ticker}"),
+            strategy: "Equity".to_owned(),
+            domicile: "Ireland".to_owned(),
+            base_currency: "USD".to_owned(),
+            distribution_policy: "Distributing".to_owned(),
+            ocf_ter_pct: 0.1,
+            distribution_frequency: "Quarterly".to_owned(),
+            replication: "Physical".to_owned(),
+            status: "Active".to_owned(),
+            last_refreshed: "2026-06-20".to_owned(),
+            source: "seed".to_owned(),
+            listings: vec![FundListing {
+                id: format!("listing-{ticker}"),
+                fund_id: id.to_owned(),
+                ticker: ticker.to_owned(),
+                exchange: "XLON".to_owned(),
+                currency: "GBP".to_owned(),
+                venue_name: "London Stock Exchange".to_owned(),
+                currency_unit: "GBp".to_owned(),
+                figi: None,
+                sedol: None,
+                last_price: 1.0,
+                last_price_date: "2026-06-20".to_owned(),
+                status: "Active".to_owned(),
+                source: "seed".to_owned(),
+            }],
+        }
+    }
+
     #[test]
     fn matches_page_commands() {
         assert_eq!(
@@ -545,6 +651,10 @@ mod tests {
         assert_eq!(
             match_command("open selected", &[]),
             CommandAction::OpenSelected
+        );
+        assert_eq!(
+            match_command("open document", &[]),
+            CommandAction::OpenDocument
         );
     }
 
@@ -713,6 +823,36 @@ mod tests {
         assert_eq!(
             match_command("diagnostics", &funds),
             CommandAction::Diagnostics
+        );
+    }
+
+    #[test]
+    fn matches_spread_commands() {
+        let funds = test_funds();
+
+        assert_eq!(
+            match_command("spread VUSA JEPG", &funds),
+            CommandAction::Spread {
+                left_fund_id: "fund-vusa".to_owned(),
+                right_fund_id: "fund-jepg".to_owned(),
+                plot: false,
+            }
+        );
+        assert_eq!(
+            match_command("VUSA - JEPG", &funds),
+            CommandAction::Spread {
+                left_fund_id: "fund-vusa".to_owned(),
+                right_fund_id: "fund-jepg".to_owned(),
+                plot: false,
+            }
+        );
+        assert_eq!(
+            match_command("plot spread VUSA JEPG", &funds),
+            CommandAction::Spread {
+                left_fund_id: "fund-vusa".to_owned(),
+                right_fund_id: "fund-jepg".to_owned(),
+                plot: true,
+            }
         );
     }
 

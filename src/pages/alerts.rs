@@ -1,10 +1,21 @@
 use crate::app_model::SelectedInstrument;
 use crate::domain::{Alert, AlertSeverity, Fund};
 use crate::filter::any_contains_ci;
-use crate::pages::{format_source, header_cell, page_heading};
-use crate::table_state::{TableId, TableState};
+use crate::pages::{format_source, header_cell, page_heading, sortable_header_cell};
+use crate::table_state::{SortSpec, TableId, TableState};
 use eframe::egui::{self, Color32};
 use egui_extras::{Column, TableBuilder};
+use std::cmp::Ordering;
+
+const COL_SEVERITY: &str = "severity";
+const COL_CATEGORY: &str = "category";
+const COL_TITLE: &str = "title";
+const COL_FUND: &str = "fund";
+const COL_STATUS: &str = "status";
+const COL_SOURCE: &str = "source";
+const COL_READ: &str = "read";
+const COL_DISMISSED: &str = "dismissed";
+const COL_CREATED: &str = "created";
 
 #[derive(Clone, Debug)]
 pub struct AlertsState {
@@ -38,12 +49,7 @@ pub fn render(
             filters(ui, state);
             ui.add_space(4.0);
 
-            let filtered_indices = alerts
-                .iter()
-                .enumerate()
-                .filter(|(_, alert)| alert_matches(alert, &state.table.filter))
-                .map(|(index, _)| index)
-                .collect::<Vec<_>>();
+            let filtered_indices = visible_alert_indices(alerts, state);
             state.table.selection.retain_visible(&filtered_indices);
             ui.label(
                 egui::RichText::new(format!(
@@ -70,20 +76,26 @@ pub fn render(
                 .column(Column::initial(86.0).at_least(70.0))
                 .column(Column::remainder().at_least(132.0))
                 .header(18.0, |mut header| {
-                    for label in [
-                        "Severity",
-                        "Category",
-                        "Title",
-                        "Message",
-                        "Fund",
-                        "Status",
-                        "Source",
-                        "Read",
-                        "Dismissed",
-                        "Created",
-                    ] {
-                        header.col(|ui| header_cell(ui, label));
-                    }
+                    header.col(|ui| {
+                        sortable_header_cell(ui, &mut state.table, COL_SEVERITY, "Severity")
+                    });
+                    header.col(|ui| {
+                        sortable_header_cell(ui, &mut state.table, COL_CATEGORY, "Category")
+                    });
+                    header.col(|ui| sortable_header_cell(ui, &mut state.table, COL_TITLE, "Title"));
+                    header.col(|ui| header_cell(ui, "Message"));
+                    header.col(|ui| sortable_header_cell(ui, &mut state.table, COL_FUND, "Fund"));
+                    header
+                        .col(|ui| sortable_header_cell(ui, &mut state.table, COL_STATUS, "Status"));
+                    header
+                        .col(|ui| sortable_header_cell(ui, &mut state.table, COL_SOURCE, "Source"));
+                    header.col(|ui| sortable_header_cell(ui, &mut state.table, COL_READ, "Read"));
+                    header.col(|ui| {
+                        sortable_header_cell(ui, &mut state.table, COL_DISMISSED, "Dismissed")
+                    });
+                    header.col(|ui| {
+                        sortable_header_cell(ui, &mut state.table, COL_CREATED, "Created")
+                    });
                 })
                 .body(|mut body| {
                     for index in filtered_indices {
@@ -108,6 +120,23 @@ pub fn render(
                                 if response.clicked() {
                                     state.table.select(index);
                                 }
+                                response.context_menu(|ui| {
+                                    if ui.button("Copy Alert Title").clicked() {
+                                        ui.copy_text(alert.title.clone());
+                                        ui.close();
+                                    }
+                                    if ui.button("Show Source").clicked() {
+                                        ui.copy_text(format_source(&alert.source));
+                                        ui.close();
+                                    }
+                                    if ui.button("Open Related Instrument").clicked() {
+                                        if let Some(ticker) = alert.fund_ticker.as_deref() {
+                                            select_ticker(funds, ticker, selected);
+                                        }
+                                        state.table.select(index);
+                                        ui.close();
+                                    }
+                                });
                             });
                             row.col(|ui| {
                                 ui.label(&alert.message);
@@ -215,12 +244,53 @@ fn alert_matches(alert: &Alert, filter: &str) -> bool {
 }
 
 fn visible_alert_indices(alerts: &[Alert], state: &AlertsState) -> Vec<usize> {
-    alerts
+    let mut indices = alerts
         .iter()
         .enumerate()
         .filter(|(_, alert)| alert_matches(alert, &state.table.filter))
         .map(|(index, _)| index)
-        .collect()
+        .collect::<Vec<_>>();
+    sort_alert_indices(alerts, &mut indices, state.table.sort.as_ref());
+    indices
+}
+
+fn sort_alert_indices(alerts: &[Alert], indices: &mut [usize], sort: Option<&SortSpec>) {
+    let Some(sort) = sort else {
+        return;
+    };
+
+    indices.sort_by(|left, right| {
+        sort.direction
+            .apply(compare_alerts(
+                &alerts[*left],
+                &alerts[*right],
+                &sort.column,
+            ))
+            .then_with(|| alerts[*left].created_time.cmp(&alerts[*right].created_time))
+    });
+}
+
+fn compare_alerts(left: &Alert, right: &Alert, column: &str) -> Ordering {
+    match column {
+        COL_SEVERITY => severity_rank(left.severity).cmp(&severity_rank(right.severity)),
+        COL_CATEGORY => left.category.cmp(&right.category),
+        COL_TITLE => left.title.cmp(&right.title),
+        COL_FUND => left.fund_ticker.cmp(&right.fund_ticker),
+        COL_STATUS => left.status.cmp(&right.status),
+        COL_SOURCE => left.source.cmp(&right.source),
+        COL_READ => left.read.cmp(&right.read),
+        COL_DISMISSED => left.dismissed.cmp(&right.dismissed),
+        COL_CREATED => left.created_time.cmp(&right.created_time),
+        _ => Ordering::Equal,
+    }
+}
+
+fn severity_rank(severity: AlertSeverity) -> u8 {
+    match severity {
+        AlertSeverity::Info => 0,
+        AlertSeverity::Warning => 1,
+        AlertSeverity::Critical => 2,
+    }
 }
 
 fn alert_totals(ui: &mut egui::Ui, alerts: &[Alert]) {
@@ -273,4 +343,38 @@ fn selected_ticker<'a>(selected: &SelectedInstrument, funds: &'a [Fund]) -> Opti
         .flat_map(|fund| fund.listings.iter())
         .find(|listing| listing.id == listing_id)
         .map(|listing| listing.ticker.as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn alert(severity: AlertSeverity, created_time: &str) -> Alert {
+        Alert {
+            id: created_time.to_owned(),
+            severity,
+            category: "Prices".to_owned(),
+            title: "Alert".to_owned(),
+            message: "Message".to_owned(),
+            fund_ticker: Some("VUSA".to_owned()),
+            status: "OPEN".to_owned(),
+            source: "mock".to_owned(),
+            read: false,
+            dismissed: false,
+            created_time: created_time.to_owned(),
+        }
+    }
+
+    #[test]
+    fn sorts_alerts_by_severity_desc() {
+        let alerts = vec![
+            alert(AlertSeverity::Info, "2026-06-18"),
+            alert(AlertSeverity::Critical, "2026-06-20"),
+        ];
+        let mut state = AlertsState::default();
+        state.table.toggle_sort(COL_SEVERITY);
+        state.table.toggle_sort(COL_SEVERITY);
+
+        assert_eq!(visible_alert_indices(&alerts, &state), vec![1, 0]);
+    }
 }

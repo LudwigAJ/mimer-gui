@@ -56,7 +56,7 @@ impl FundDetailTab {
             Self::Holdings => "Holdings",
             Self::Documents => "Documents",
             Self::Jobs => "Jobs",
-            Self::Diffs => "Diffs",
+            Self::Diffs => "Changes",
         }
     }
 }

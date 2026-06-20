@@ -1,10 +1,21 @@
 use crate::app_model::SelectedInstrument;
 use crate::domain::{Fund, HoldingExposure};
 use crate::filter::any_contains_ci;
-use crate::pages::{format_number, format_pct, format_source, header_cell, page_heading};
-use crate::table_state::{TableId, TableState};
+use crate::pages::{format_number, format_pct, format_source, page_heading, sortable_header_cell};
+use crate::table_state::{SortSpec, TableId, TableState};
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
+use std::cmp::Ordering;
+
+const COL_COMPANY: &str = "company";
+const COL_TICKER: &str = "ticker";
+const COL_COUNTRY: &str = "country";
+const COL_SECTOR: &str = "sector";
+const COL_WEIGHT: &str = "weight";
+const COL_CHANGE: &str = "change";
+const COL_SOURCE_ETF: &str = "source_etf";
+const COL_AS_OF: &str = "as_of";
+const COL_SOURCE: &str = "source";
 
 #[derive(Clone, Debug)]
 pub struct HoldingsState {
@@ -69,12 +80,7 @@ fn holdings_table(
     selected: &mut SelectedInstrument,
     state: &mut HoldingsState,
 ) -> bool {
-    let filtered_holdings = holdings
-        .iter()
-        .enumerate()
-        .filter(|(_, holding)| holding_matches(holding, &state.table.filter))
-        .map(|(index, _)| index)
-        .collect::<Vec<_>>();
+    let filtered_holdings = visible_holding_indices(holdings, state);
     state.table.selection.retain_visible(&filtered_holdings);
     let mut open_detail = false;
 
@@ -102,23 +108,20 @@ fn holdings_table(
         .column(Column::initial(104.0).at_least(88.0))
         .column(Column::remainder().at_least(120.0))
         .header(18.0, |mut header| {
-            for label in [
-                "Company",
-                "Ticker",
-                "Country",
-                "Sector",
-                "Weight",
-                "Change",
-                "Source ETF",
-                "As-of date",
-                "Source",
-            ] {
-                header.col(|ui| header_cell(ui, label));
-            }
+            header.col(|ui| sortable_header_cell(ui, &mut state.table, COL_COMPANY, "Company"));
+            header.col(|ui| sortable_header_cell(ui, &mut state.table, COL_TICKER, "Ticker"));
+            header.col(|ui| sortable_header_cell(ui, &mut state.table, COL_COUNTRY, "Country"));
+            header.col(|ui| sortable_header_cell(ui, &mut state.table, COL_SECTOR, "Sector"));
+            header.col(|ui| sortable_header_cell(ui, &mut state.table, COL_WEIGHT, "Weight"));
+            header.col(|ui| sortable_header_cell(ui, &mut state.table, COL_CHANGE, "Change"));
+            header
+                .col(|ui| sortable_header_cell(ui, &mut state.table, COL_SOURCE_ETF, "Source ETF"));
+            header.col(|ui| sortable_header_cell(ui, &mut state.table, COL_AS_OF, "As-of date"));
+            header.col(|ui| sortable_header_cell(ui, &mut state.table, COL_SOURCE, "Source"));
         })
         .body(|mut body| {
             for index in filtered_holdings {
-                let holding = &holdings[index];
+                let holding = holdings[index].clone();
                 body.row(20.0, |mut row| {
                     row.col(|ui| {
                         let response = ui.selectable_label(
@@ -128,6 +131,35 @@ fn holdings_table(
                         if response.clicked() {
                             state.table.select(index);
                         }
+                        response.context_menu(|ui| {
+                            if ui.button("Open Holding").clicked() {
+                                state.table.select(index);
+                                select_ticker(funds, &holding.source_etf, selected);
+                                open_detail = true;
+                                ui.close();
+                            }
+                            if ui.button("Plot if available").clicked() {
+                                ui.copy_text(holding.ticker.clone());
+                                ui.close();
+                            }
+                            if ui.button("Show Source ETFs").clicked() {
+                                ui.copy_text(holding.source_etf.clone());
+                                ui.close();
+                            }
+                            if ui.button("Explain Exposure").clicked() {
+                                ui.copy_text(format!(
+                                    "{} {} via {}",
+                                    holding.ticker,
+                                    format_pct(holding.weight_pct),
+                                    holding.source_etf
+                                ));
+                                ui.close();
+                            }
+                            if ui.button("Copy Row Label").clicked() {
+                                ui.copy_text(format!("{} {}", holding.ticker, holding.company));
+                                ui.close();
+                            }
+                        });
                     });
                     row.col(|ui| {
                         ui.monospace(&holding.ticker);
@@ -171,6 +203,64 @@ fn holdings_table(
             }
         });
     open_detail
+}
+
+fn visible_holding_indices(holdings: &[HoldingExposure], state: &HoldingsState) -> Vec<usize> {
+    let mut indices = holdings
+        .iter()
+        .enumerate()
+        .filter(|(_, holding)| holding_matches(holding, &state.table.filter))
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    sort_holding_indices(holdings, &mut indices, state.table.sort.as_ref());
+    indices
+}
+
+fn sort_holding_indices(
+    holdings: &[HoldingExposure],
+    indices: &mut [usize],
+    sort: Option<&SortSpec>,
+) {
+    let Some(sort) = sort else {
+        return;
+    };
+
+    indices.sort_by(|left, right| {
+        sort.direction
+            .apply(compare_holdings(
+                &holdings[*left],
+                &holdings[*right],
+                &sort.column,
+            ))
+            .then_with(|| holdings[*left].ticker.cmp(&holdings[*right].ticker))
+    });
+}
+
+fn compare_holdings(left: &HoldingExposure, right: &HoldingExposure, column: &str) -> Ordering {
+    match column {
+        COL_COMPANY => left.company.cmp(&right.company),
+        COL_TICKER => left.ticker.cmp(&right.ticker),
+        COL_COUNTRY => left.country.cmp(&right.country),
+        COL_SECTOR => left.sector.cmp(&right.sector),
+        COL_WEIGHT => left.weight_pct.total_cmp(&right.weight_pct),
+        COL_CHANGE => compare_optional_f64(
+            left.change_since_previous_pct,
+            right.change_since_previous_pct,
+        ),
+        COL_SOURCE_ETF => left.source_etf.cmp(&right.source_etf),
+        COL_AS_OF => left.as_of_date.cmp(&right.as_of_date),
+        COL_SOURCE => left.source.cmp(&right.source),
+        _ => Ordering::Equal,
+    }
+}
+
+fn compare_optional_f64(left: Option<f64>, right: Option<f64>) -> Ordering {
+    match (left, right) {
+        (Some(left), Some(right)) => left.total_cmp(&right),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => Ordering::Equal,
+    }
 }
 
 fn holding_matches(holding: &HoldingExposure, filter: &str) -> bool {
@@ -252,4 +342,33 @@ fn selected_source_ticker<'a>(selected: &SelectedInstrument, funds: &'a [Fund]) 
         .flat_map(|fund| fund.listings.iter())
         .find(|listing| listing.id == listing_id)
         .map(|listing| listing.ticker.as_str())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn holding(ticker: &str, weight_pct: f64) -> HoldingExposure {
+        HoldingExposure {
+            company: format!("{ticker} plc"),
+            ticker: ticker.to_owned(),
+            country: "GB".to_owned(),
+            sector: "Financials".to_owned(),
+            weight_pct,
+            change_since_previous_pct: None,
+            source_etf: "ISF".to_owned(),
+            as_of_date: "2026-06-20".to_owned(),
+            source: "issuer".to_owned(),
+        }
+    }
+
+    #[test]
+    fn sorts_holdings_by_weight_desc() {
+        let holdings = vec![holding("A", 1.0), holding("B", 3.0)];
+        let mut state = HoldingsState::default();
+        state.table.toggle_sort(COL_WEIGHT);
+        state.table.toggle_sort(COL_WEIGHT);
+
+        assert_eq!(visible_holding_indices(&holdings, &state), vec![1, 0]);
+    }
 }
