@@ -35,6 +35,11 @@ pub fn is_wide(width: f32) -> bool {
     width >= 1200.0
 }
 
+pub fn fit_width(available: f32, preferred: f32, min: f32, max: f32) -> f32 {
+    let available = available.max(0.0);
+    preferred.clamp(min.min(available), max.min(available))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -45,5 +50,12 @@ mod tests {
         assert!(is_medium(900.0));
         assert!(is_medium(1199.0));
         assert!(is_wide(1200.0));
+    }
+
+    #[test]
+    fn fit_width_never_exceeds_available_width() {
+        assert_eq!(fit_width(180.0, 300.0, 220.0, 380.0), 180.0);
+        assert_eq!(fit_width(600.0, 300.0, 220.0, 380.0), 300.0);
+        assert_eq!(fit_width(900.0, 760.0, 220.0, 380.0), 380.0);
     }
 }

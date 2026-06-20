@@ -1,6 +1,7 @@
 use crate::compute::curves as curve_compute;
 use crate::pages::{format_number, format_pct, format_source, header_cell, page_heading};
 use crate::ui::date::date_text_field;
+use crate::ui::metrics;
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
 use egui_plot::{Line, Plot, PlotPoints};
@@ -85,29 +86,14 @@ pub fn render(ui: &mut egui::Ui, state: &mut CurvesState) {
 
             let curve =
                 curve_compute::mock_curve(state.currency.as_str(), state.curve_type.as_str());
-            let content_width = ui.available_width();
-            if content_width >= 1080.0 {
-                ui.horizontal(|ui| {
-                    let table_width = (content_width * 0.44).clamp(520.0, 780.0);
-                    ui.allocate_ui(egui::vec2(table_width, ui.available_height()), |ui| {
-                        curve_table(ui, &curve)
-                    });
-                    ui.separator();
-                    ui.allocate_ui(
-                        egui::vec2(ui.available_width(), ui.available_height()),
-                        |ui| curve_plot(ui, state, &curve),
-                    );
-                });
-            } else {
-                curve_table(ui, &curve);
-                ui.add_space(8.0);
-                curve_plot(ui, state, &curve);
-            }
+            curve_table(ui, &curve);
+            ui.add_space(metrics::SPACE_2);
+            curve_plot(ui, state, &curve);
         });
 }
 
 fn controls(ui: &mut egui::Ui, state: &mut CurvesState) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label("Currency");
         egui::ComboBox::from_id_salt("curve_currency_select")
             .selected_text(state.currency.as_str())
@@ -193,7 +179,6 @@ fn curve_table(ui: &mut egui::Ui, curve: &[curve_compute::CurvePoint]) {
 }
 
 fn curve_plot(ui: &mut egui::Ui, state: &CurvesState, curve: &[curve_compute::CurvePoint]) {
-    ui.set_min_width(420.0);
     ui.label(egui::RichText::new("Curve shape").strong());
     let points: PlotPoints<'_> = curve
         .iter()

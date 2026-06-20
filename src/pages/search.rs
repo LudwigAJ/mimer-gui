@@ -199,7 +199,12 @@ pub fn render(
             page_heading(ui, "Search");
             ui.horizontal_wrapped(|ui| {
                 ui.label("Query");
-                let query_width = (ui.available_width() * 0.50).clamp(320.0, 760.0);
+                let query_width = metrics::fit_width(
+                    ui.available_width(),
+                    ui.available_width() * 0.70,
+                    180.0,
+                    760.0,
+                );
                 let response = ui.add_sized(
                     [query_width, metrics::ROW_HEIGHT_COMPACT],
                     egui::TextEdit::singleline(&mut state.query_text)
@@ -294,28 +299,11 @@ pub fn render(
                 action = Some(SearchAction::Open(result.clone()));
             }
 
-            let content_width = ui.available_width();
-            if metrics::is_wide(content_width) {
-                ui.horizontal(|ui| {
-                    let inspector_width = (content_width * 0.28).clamp(320.0, 460.0);
-                    let table_width = (content_width - inspector_width - 18.0).max(680.0);
-                    ui.allocate_ui(egui::vec2(table_width, ui.available_height()), |ui| {
-                        if action.is_none() {
-                            action = results_table(ui, &results, state);
-                        }
-                    });
-                    ui.separator();
-                    ui.allocate_ui(egui::vec2(inspector_width, ui.available_height()), |ui| {
-                        result_inspector(ui, &results, state);
-                    });
-                });
-            } else {
-                if action.is_none() {
-                    action = results_table(ui, &results, state);
-                }
-                ui.add_space(metrics::SPACE_2);
-                result_inspector(ui, &results, state);
+            if action.is_none() {
+                action = results_table(ui, &results, state);
             }
+            ui.add_space(metrics::SPACE_2);
+            result_inspector(ui, &results, state);
         });
     action
 }
@@ -618,24 +606,41 @@ fn results_table(
     }
 
     let table_height = (ui.available_height() - metrics::SPACE_6).clamp(260.0, 720.0);
-    TableBuilder::new(ui)
+    let compact = ui.available_width() < 760.0;
+    let mut table = TableBuilder::new(ui)
         .id_salt("search_results_table")
         .striped(true)
         .resizable(true)
         .auto_shrink(false)
-        .max_scroll_height(table_height)
-        .column(Column::initial(92.0).at_least(76.0))
-        .column(Column::initial(116.0).at_least(84.0).clip(true))
-        .column(Column::remainder().at_least(220.0).clip(true))
-        .column(Column::initial(178.0).at_least(120.0).clip(true))
-        .column(Column::initial(110.0).at_least(86.0))
-        .column(Column::initial(104.0).at_least(80.0))
-        .column(Column::initial(96.0).at_least(82.0))
+        .max_scroll_height(table_height);
+
+    if compact {
+        table = table
+            .column(Column::initial(92.0).at_least(76.0))
+            .column(Column::initial(116.0).at_least(84.0).clip(true))
+            .column(Column::remainder().at_least(220.0).clip(true))
+            .column(Column::initial(110.0).at_least(86.0))
+            .column(Column::initial(104.0).at_least(80.0))
+            .column(Column::initial(96.0).at_least(82.0));
+    } else {
+        table = table
+            .column(Column::initial(92.0).at_least(76.0))
+            .column(Column::initial(116.0).at_least(84.0).clip(true))
+            .column(Column::remainder().at_least(220.0).clip(true))
+            .column(Column::initial(178.0).at_least(120.0).clip(true))
+            .column(Column::initial(110.0).at_least(86.0))
+            .column(Column::initial(104.0).at_least(80.0))
+            .column(Column::initial(96.0).at_least(82.0));
+    }
+
+    table
         .header(18.0, |mut header| {
             header.col(|ui| header_cell(ui, "Type"));
             header.col(|ui| header_cell(ui, "Symbol"));
             header.col(|ui| header_cell(ui, "Name"));
-            header.col(|ui| header_cell(ui, "Identifier"));
+            if !compact {
+                header.col(|ui| header_cell(ui, "Identifier"));
+            }
             header.col(|ui| header_cell(ui, "Source"));
             header.col(|ui| header_cell(ui, "Status"));
             header.col(|ui| header_cell(ui, "Action"));
@@ -664,10 +669,12 @@ fn results_table(
                             .on_hover_cursor(egui::CursorIcon::PointingHand);
                         handle_result_response(&response, index, result, state, &mut action);
                     });
-                    row.col(|ui| {
-                        ui.monospace(result.identifier.as_deref().unwrap_or("-"))
-                            .on_hover_text(result.identifier.as_deref().unwrap_or("-"));
-                    });
+                    if !compact {
+                        row.col(|ui| {
+                            ui.monospace(result.identifier.as_deref().unwrap_or("-"))
+                                .on_hover_text(result.identifier.as_deref().unwrap_or("-"));
+                        });
+                    }
                     row.col(|ui| {
                         ui.monospace(format_source(&result.source))
                             .on_hover_text(format!("Source: {}", result.source));

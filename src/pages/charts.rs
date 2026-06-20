@@ -10,6 +10,7 @@ use crate::source::{
 use crate::table_state::{SortSpec, TableState};
 use crate::timeseries::{TimeSeries, TimeSeriesKind, TimeSeriesPoint, find_series};
 use crate::ui::grid_helpers::{KvRow, kv_grid};
+use crate::ui::metrics;
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
 use egui_plot::{Line, Plot, PlotPoints};
@@ -46,27 +47,31 @@ pub fn render(
     ensure_default_plot(state, snapshot);
     let mut action = None;
 
-    let stale_count = snapshot.portfolio_summary.stale_warning_count;
-    page_heading(
-        ui,
-        &format!(
-            "Charts | WS: {} | {} | {} stale | {}",
-            snapshot.workspace.name,
-            snapshot.portfolio_summary.base_currency,
-            stale_count,
-            format_source("mock")
-        ),
-    );
-    controls(ui, state, snapshot, &mut action);
-    recent_plots(ui, state);
-    ui.add_space(6.0);
+    egui::ScrollArea::vertical()
+        .auto_shrink(false)
+        .show(ui, |ui| {
+            let stale_count = snapshot.portfolio_summary.stale_warning_count;
+            page_heading(
+                ui,
+                &format!(
+                    "Charts | WS: {} | {} | {} stale | {}",
+                    snapshot.workspace.name,
+                    snapshot.portfolio_summary.base_currency,
+                    stale_count,
+                    format_source("mock")
+                ),
+            );
+            controls(ui, state, snapshot, &mut action);
+            recent_plots(ui, state);
+            ui.add_space(6.0);
 
-    let Some(request) = state.active_plot.clone() else {
-        ui.monospace("No plot loaded. Try: plot portfolio");
-        return action;
-    };
+            let Some(request) = state.active_plot.clone() else {
+                ui.monospace("No plot loaded. Try: plot portfolio");
+                return;
+            };
 
-    plot_workspace(ui, state, &request, snapshot, &mut action);
+            plot_workspace(ui, state, &request, snapshot, &mut action);
+        });
 
     action
 }
@@ -368,40 +373,19 @@ fn plot_workspace(
     };
     let plot_height = (available.y - table_height - 22.0).max(260.0);
 
-    if ui.available_width() >= 980.0 {
-        ui.horizontal(|ui| {
-            let metadata_width = 292.0;
-            let plot_width = (ui.available_width() - metadata_width - 12.0).max(420.0);
-            ui.allocate_ui(egui::vec2(plot_width, plot_height), |ui| {
-                plot_area(
-                    ui,
-                    state,
-                    request,
-                    &snapshot.time_series,
-                    plot_height,
-                    action,
-                );
-            });
-            ui.separator();
-            ui.allocate_ui(egui::vec2(metadata_width, plot_height), |ui| {
-                plot_metadata(ui, state, request, snapshot);
-            });
-        });
-    } else {
-        plot_area(
-            ui,
-            state,
-            request,
-            &snapshot.time_series,
-            plot_height,
-            action,
-        );
-        ui.add_space(6.0);
-        plot_metadata(ui, state, request, snapshot);
-    }
+    plot_area(
+        ui,
+        state,
+        request,
+        &snapshot.time_series,
+        plot_height,
+        action,
+    );
+    ui.add_space(metrics::SPACE_2);
+    plot_metadata(ui, state, request, snapshot);
 
     if request.options.show_table {
-        ui.add_space(6.0);
+        ui.add_space(metrics::SPACE_2);
         let series = plot_series_for_request(request, &snapshot.time_series);
         if series.is_empty() {
             ui.monospace("No chart data. Try: plot portfolio");
@@ -518,7 +502,6 @@ fn plot_metadata(
     request: &PlotRequest,
     snapshot: &DashboardSnapshot,
 ) {
-    ui.set_min_width(260.0);
     ui.label(egui::RichText::new("Selected").strong());
     let subject = subject_label(snapshot, &request.subject);
     let overlays = request

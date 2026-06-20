@@ -9,6 +9,7 @@ use crate::pages::{
     format_money, format_number, format_pct, format_source, header_cell, page_heading,
 };
 use crate::timeseries::{TimeSeries, TimeSeriesKind, find_series};
+use crate::ui::metrics;
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
 use egui_plot::{Line, Plot, PlotPoints};
@@ -94,49 +95,15 @@ pub fn render(
 
             overview(ui, fund);
             ui.add_space(8.0);
-            let content_width = ui.available_width();
-            if content_width >= 1120.0 {
-                let side_width = (content_width * 0.30).clamp(340.0, 480.0);
-                ui.horizontal(|ui| {
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(side_width, ui.available_height()),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            listings_table(ui, fund, selected_listing_id.as_deref(), &mut next_listing);
-                            ui.add_space(8.0);
-                            freshness_panel(ui, fund, snapshot);
-                            ui.add_space(8.0);
-                            compact_documents_panel(ui, &snapshot.documents, fund);
-                        },
-                    );
-                    ui.separator();
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(ui.available_width(), ui.available_height()),
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            tab_strip(ui, state);
-                            ui.add_space(6.0);
-                            action = tab_content(
-                                ui,
-                                state.tab,
-                                fund,
-                                selected_listing_id.as_deref(),
-                                snapshot,
-                            );
-                        },
-                    );
-                });
-            } else {
-                listings_table(ui, fund, selected_listing_id.as_deref(), &mut next_listing);
-                ui.add_space(8.0);
-                freshness_panel(ui, fund, snapshot);
-                ui.add_space(8.0);
-                compact_documents_panel(ui, &snapshot.documents, fund);
-                ui.separator();
-                tab_strip(ui, state);
-                ui.add_space(6.0);
-                action = tab_content(ui, state.tab, fund, selected_listing_id.as_deref(), snapshot);
-            }
+            listings_table(ui, fund, selected_listing_id.as_deref(), &mut next_listing);
+            ui.add_space(metrics::SPACE_2);
+            freshness_panel(ui, fund, snapshot);
+            ui.add_space(metrics::SPACE_2);
+            compact_documents_panel(ui, &snapshot.documents, fund);
+            ui.separator();
+            tab_strip(ui, state);
+            ui.add_space(6.0);
+            action = tab_content(ui, state.tab, fund, selected_listing_id.as_deref(), snapshot);
         });
 
     if let Some((fund_id, listing_id)) = next_listing {
@@ -214,53 +181,51 @@ fn tab_content(
 fn overview(ui: &mut egui::Ui, fund: &Fund) {
     ui.label(egui::RichText::new("Reference data").strong());
     egui::Grid::new("fund_detail_overview")
-        .num_columns(4)
-        .min_col_width((ui.available_width() / 5.8).clamp(128.0, 220.0))
+        .num_columns(2)
+        .min_col_width((ui.available_width() * 0.32).clamp(112.0, 220.0))
         .striped(true)
         .show(ui, |ui| {
             ui.label("Name");
             ui.label(&fund.name);
+            ui.end_row();
             ui.label("Provider");
             ui.label(&fund.provider);
             ui.end_row();
-
             ui.label("ISIN");
             ui.monospace(&fund.isin);
+            ui.end_row();
             ui.label("Domicile");
             ui.label(&fund.domicile);
             ui.end_row();
-
             ui.label("Strategy");
             ui.label(&fund.strategy);
+            ui.end_row();
             ui.label("Replication/type");
             ui.label(&fund.replication);
             ui.end_row();
-
             ui.label("OCF/TER");
             ui.label(format_pct(f64::from(fund.ocf_ter_pct)));
+            ui.end_row();
             ui.label("Distribution");
             ui.label(format!(
                 "{} | {}",
                 fund.distribution_frequency, fund.distribution_policy
             ));
             ui.end_row();
-
             ui.label("Base currency");
             ui.monospace(&fund.base_currency);
+            ui.end_row();
             ui.label("Status");
             ui.label(&fund.status);
             ui.end_row();
-
             ui.label("Last refreshed");
             ui.label(fmt_date_str(&fund.last_refreshed));
+            ui.end_row();
             ui.label("Fund ID");
             ui.monospace(&fund.id);
             ui.end_row();
-
             ui.label("Source");
             ui.monospace(format_source(&fund.source));
-            ui.label("");
-            ui.label("");
             ui.end_row();
         });
 }
@@ -272,37 +237,64 @@ fn listings_table(
     next_listing: &mut Option<(String, String)>,
 ) {
     ui.label(egui::RichText::new("Listings").strong());
-    TableBuilder::new(ui)
+    let compact = ui.available_width() < 980.0;
+    let mut table = TableBuilder::new(ui)
         .id_salt("fund_detail_listings")
         .striped(true)
         .resizable(true)
         .auto_shrink(false)
-        .max_scroll_height(150.0)
-        .column(Column::initial(76.0).at_least(60.0))
-        .column(Column::initial(74.0).at_least(62.0))
-        .column(Column::initial(66.0).at_least(54.0))
-        .column(Column::initial(70.0).at_least(56.0))
-        .column(Column::initial(180.0).at_least(120.0).clip(true))
-        .column(Column::initial(90.0).at_least(76.0))
-        .column(Column::initial(108.0).at_least(86.0))
-        .column(Column::initial(130.0).at_least(100.0).clip(true))
-        .column(Column::initial(108.0).at_least(86.0))
-        .column(Column::initial(88.0).at_least(70.0))
-        .column(Column::remainder().at_least(104.0))
+        .max_scroll_height(150.0);
+
+    if compact {
+        table = table
+            .column(Column::initial(76.0).at_least(60.0))
+            .column(Column::initial(74.0).at_least(62.0))
+            .column(Column::initial(66.0).at_least(54.0))
+            .column(Column::initial(90.0).at_least(76.0))
+            .column(Column::initial(88.0).at_least(70.0))
+            .column(Column::remainder().at_least(104.0));
+    } else {
+        table = table
+            .column(Column::initial(76.0).at_least(60.0))
+            .column(Column::initial(74.0).at_least(62.0))
+            .column(Column::initial(66.0).at_least(54.0))
+            .column(Column::initial(70.0).at_least(56.0))
+            .column(Column::initial(180.0).at_least(120.0).clip(true))
+            .column(Column::initial(90.0).at_least(76.0))
+            .column(Column::initial(108.0).at_least(86.0))
+            .column(Column::initial(130.0).at_least(100.0).clip(true))
+            .column(Column::initial(108.0).at_least(86.0))
+            .column(Column::initial(88.0).at_least(70.0))
+            .column(Column::remainder().at_least(104.0));
+    }
+
+    table
         .header(18.0, |mut header| {
-            for label in [
-                "Ticker",
-                "Exchange",
-                "Ccy",
-                "Unit",
-                "Venue",
-                "Last price",
-                "Price date",
-                "FIGI",
-                "SEDOL",
-                "Status",
-                "Source",
-            ] {
+            let labels: &[&str] = if compact {
+                &[
+                    "Ticker",
+                    "Exchange",
+                    "Ccy",
+                    "Last price",
+                    "Status",
+                    "Source",
+                ]
+            } else {
+                &[
+                    "Ticker",
+                    "Exchange",
+                    "Ccy",
+                    "Unit",
+                    "Venue",
+                    "Last price",
+                    "Price date",
+                    "FIGI",
+                    "SEDOL",
+                    "Status",
+                    "Source",
+                ]
+            };
+            for label in labels {
                 header.col(|ui| header_cell(ui, label));
             }
         })
@@ -321,24 +313,28 @@ fn listings_table(
                     row.col(|ui| {
                         ui.monospace(&listing.currency);
                     });
-                    row.col(|ui| {
-                        ui.monospace(&listing.currency_unit);
-                    });
-                    row.col(|ui| {
-                        ui.label(&listing.venue_name);
-                    });
+                    if !compact {
+                        row.col(|ui| {
+                            ui.monospace(&listing.currency_unit);
+                        });
+                        row.col(|ui| {
+                            ui.label(&listing.venue_name);
+                        });
+                    }
                     row.col(|ui| {
                         ui.label(format_money(&listing.currency, listing.last_price));
                     });
-                    row.col(|ui| {
-                        ui.label(fmt_date_str(&listing.last_price_date));
-                    });
-                    row.col(|ui| {
-                        ui.monospace(fmt_optional(listing.figi.as_deref()));
-                    });
-                    row.col(|ui| {
-                        ui.monospace(fmt_optional(listing.sedol.as_deref()));
-                    });
+                    if !compact {
+                        row.col(|ui| {
+                            ui.label(fmt_date_str(&listing.last_price_date));
+                        });
+                        row.col(|ui| {
+                            ui.monospace(fmt_optional(listing.figi.as_deref()));
+                        });
+                        row.col(|ui| {
+                            ui.monospace(fmt_optional(listing.sedol.as_deref()));
+                        });
+                    }
                     row.col(|ui| {
                         ui.label(fmt_status(&listing.status));
                     });
@@ -360,17 +356,19 @@ fn selected_listing_panel(ui: &mut egui::Ui, fund: &Fund, selected_listing_id: O
 
     ui.label(egui::RichText::new("Selected listing context").strong());
     egui::Grid::new("fund_detail_listing_context")
-        .num_columns(4)
-        .min_col_width((ui.available_width() / 5.2).clamp(112.0, 190.0))
+        .num_columns(2)
+        .min_col_width((ui.available_width() * 0.32).clamp(112.0, 190.0))
         .striped(true)
         .show(ui, |ui| {
             ui.label("Ticker");
             ui.monospace(&listing.ticker);
+            ui.end_row();
             ui.label("Venue");
             ui.label(&listing.venue_name);
             ui.end_row();
             ui.label("Exchange");
             ui.monospace(&listing.exchange);
+            ui.end_row();
             ui.label("Listing ID");
             ui.monospace(&listing.id);
             ui.end_row();
@@ -415,7 +413,7 @@ fn compact_documents_panel(ui: &mut egui::Ui, documents: &[DocumentSnapshot], fu
         .filter(|document| document.fund_id == fund.id)
         .take(5)
     {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.monospace(&document.document_type);
             ui.label(fmt_status(&document.status));
         });
@@ -429,22 +427,25 @@ fn related_position(ui: &mut egui::Ui, positions: &[Position], fund: &Fund, base
         .find(|position| position.fund_id == fund.id)
     {
         egui::Grid::new("fund_detail_position")
-            .num_columns(4)
-            .min_col_width((ui.available_width() / 5.2).clamp(120.0, 200.0))
+            .num_columns(2)
+            .min_col_width((ui.available_width() * 0.32).clamp(112.0, 200.0))
             .striped(true)
             .show(ui, |ui| {
                 ui.label("Units");
                 ui.monospace(format!("{:.2}", position.units));
+                ui.end_row();
                 ui.label("Market value");
                 ui.monospace(format_money(base_currency, position.market_value));
                 ui.end_row();
                 ui.label("Weight");
                 ui.monospace(format_pct(position.portfolio_weight_pct));
+                ui.end_row();
                 ui.label("Projected income");
                 ui.monospace(format_money(base_currency, position.projected_income));
                 ui.end_row();
                 ui.label("Freshness");
                 ui.label(fmt_status(position.freshness.as_str()));
+                ui.end_row();
                 ui.label("Position ticker");
                 ui.monospace(&position.ticker);
                 ui.end_row();

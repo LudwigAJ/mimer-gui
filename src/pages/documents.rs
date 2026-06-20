@@ -6,6 +6,7 @@ use crate::format::{fmt_date_str, fmt_status};
 use crate::pages::format_source;
 use crate::pages::{header_cell, page_heading, sortable_header_cell};
 use crate::table_state::{SortSpec, TableId, TableState};
+use crate::ui::metrics;
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
 use std::cmp::Ordering;
@@ -59,24 +60,9 @@ pub fn render(
             filters(ui, state);
             ui.add_space(4.0);
 
-            let content_width = ui.available_width();
-            if content_width >= 1180.0 {
-                ui.horizontal(|ui| {
-                    let preview_width = (content_width * 0.28).clamp(320.0, 460.0);
-                    let table_width = (content_width - preview_width - 18.0).max(620.0);
-                    ui.allocate_ui(egui::vec2(table_width, ui.available_height()), |ui| {
-                        action = documents_table(ui, documents, funds, selected, state);
-                    });
-                    ui.separator();
-                    ui.allocate_ui(egui::vec2(preview_width, ui.available_height()), |ui| {
-                        document_diff_panel(ui, documents, state)
-                    });
-                });
-            } else {
-                action = documents_table(ui, documents, funds, selected, state);
-                ui.add_space(8.0);
-                document_diff_panel(ui, documents, state);
-            }
+            action = documents_table(ui, documents, funds, selected, state);
+            ui.add_space(metrics::SPACE_2);
+            document_diff_panel(ui, documents, state);
         });
     action
 }
@@ -254,7 +240,7 @@ pub fn handle_keyboard(
 fn filters(ui: &mut egui::Ui, state: &mut DocumentsState) {
     ui.horizontal_wrapped(|ui| {
         ui.label("Filter");
-        let filter_width = (ui.available_width() * 0.34).clamp(220.0, 380.0);
+        let filter_width = metrics::fit_width(ui.available_width(), 320.0, 180.0, 380.0);
         ui.add_sized(
             [filter_width, 20.0],
             egui::TextEdit::singleline(&mut state.table.filter)
@@ -289,28 +275,45 @@ fn documents_table(
     );
 
     let table_height = (ui.available_height() - 28.0).clamp(260.0, 620.0);
-    TableBuilder::new(ui)
+    let compact = ui.available_width() < 760.0;
+    let mut table = TableBuilder::new(ui)
         .id_salt("documents_table")
         .striped(true)
         .resizable(true)
         .auto_shrink(false)
-        .max_scroll_height(table_height)
-        .column(Column::initial(78.0).at_least(64.0))
-        .column(Column::initial(126.0).at_least(100.0))
-        .column(Column::initial(104.0).at_least(86.0))
-        .column(Column::initial(94.0).at_least(78.0))
-        .column(Column::initial(160.0).at_least(120.0).clip(true))
-        .column(Column::initial(118.0).at_least(90.0))
-        .column(Column::remainder().at_least(130.0))
+        .max_scroll_height(table_height);
+
+    if compact {
+        table = table
+            .column(Column::initial(78.0).at_least(64.0))
+            .column(Column::remainder().at_least(120.0).clip(true))
+            .column(Column::initial(104.0).at_least(86.0))
+            .column(Column::initial(94.0).at_least(78.0))
+            .column(Column::initial(118.0).at_least(90.0));
+    } else {
+        table = table
+            .column(Column::initial(78.0).at_least(64.0))
+            .column(Column::initial(126.0).at_least(100.0))
+            .column(Column::initial(104.0).at_least(86.0))
+            .column(Column::initial(94.0).at_least(78.0))
+            .column(Column::initial(118.0).at_least(90.0))
+            .column(Column::initial(160.0).at_least(120.0).clip(true))
+            .column(Column::remainder().at_least(130.0));
+    }
+
+    table
         .header(18.0, |mut header| {
             header.col(|ui| sortable_header_cell(ui, &mut state.table, COL_TICKER, "ETF"));
             header.col(|ui| sortable_header_cell(ui, &mut state.table, COL_TYPE, "Document type"));
             header.col(|ui| sortable_header_cell(ui, &mut state.table, COL_DATE, "Latest date"));
             header.col(|ui| sortable_header_cell(ui, &mut state.table, COL_STATUS, "Status"));
-            header.col(|ui| header_cell(ui, "Hash/change"));
             header.col(|ui| sortable_header_cell(ui, &mut state.table, COL_SOURCE, "Source"));
-            header
-                .col(|ui| sortable_header_cell(ui, &mut state.table, COL_CHECKED, "Last checked"));
+            if !compact {
+                header.col(|ui| header_cell(ui, "Hash/change"));
+                header.col(|ui| {
+                    sortable_header_cell(ui, &mut state.table, COL_CHECKED, "Last checked");
+                });
+            }
         })
         .body(|mut body| {
             for index in filtered_documents {
@@ -393,14 +396,16 @@ fn documents_table(
                         ui.label(fmt_status(&document.status));
                     });
                     row.col(|ui| {
-                        ui.label(&document.content_hash_change);
-                    });
-                    row.col(|ui| {
                         ui.monospace(format_source(&document.source));
                     });
-                    row.col(|ui| {
-                        ui.label(fmt_date_str(&document.last_checked));
-                    });
+                    if !compact {
+                        row.col(|ui| {
+                            ui.label(&document.content_hash_change);
+                        });
+                        row.col(|ui| {
+                            ui.label(fmt_date_str(&document.last_checked));
+                        });
+                    }
                 });
             }
         });
@@ -466,7 +471,6 @@ fn document_matches(document: &DocumentSnapshot, filter: &str) -> bool {
 }
 
 fn document_diff_panel(ui: &mut egui::Ui, documents: &[DocumentSnapshot], state: &DocumentsState) {
-    ui.set_min_width(300.0);
     ui.label(egui::RichText::new("Changes preview").strong());
     ui.label(egui::RichText::new("Mock document/entity changes. Spreads are separate.").weak());
 
@@ -494,7 +498,7 @@ fn document_diff_panel(ui: &mut egui::Ui, documents: &[DocumentSnapshot], state:
         ));
         for field in &diff.fields {
             if field.status != DiffStatus::Unchanged {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(&field.field_name);
                     ui.monospace(field.left_value.as_deref().unwrap_or("-"));
                     ui.label(">");

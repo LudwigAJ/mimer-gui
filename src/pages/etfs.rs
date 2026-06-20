@@ -8,6 +8,7 @@ use crate::pages::{
 use crate::table_state::{SortSpec, TableId, TableState};
 use crate::timeseries::TimeSeriesKind;
 use crate::ui::grid_helpers::{KvRow, kv_grid};
+use crate::ui::metrics;
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
 use std::cmp::Ordering;
@@ -64,24 +65,9 @@ pub fn render(
             let visible_indices = visible_fund_indices(funds, state);
             state.table.selection.retain_visible(&visible_indices);
 
-            let content_width = ui.available_width();
-            if content_width >= 1180.0 {
-                ui.horizontal(|ui| {
-                    let detail_width = (content_width * 0.26).clamp(300.0, 440.0);
-                    let table_width = (content_width - detail_width - 18.0).max(680.0);
-                    ui.allocate_ui(egui::vec2(table_width, ui.available_height()), |ui| {
-                        action = funds_table(ui, funds, &visible_indices, selected, state);
-                    });
-                    ui.separator();
-                    ui.allocate_ui(egui::vec2(detail_width, ui.available_height()), |ui| {
-                        selected_fund_panel(ui, funds, selected)
-                    });
-                });
-            } else {
-                action = funds_table(ui, funds, &visible_indices, selected, state);
-                ui.add_space(8.0);
-                selected_fund_panel(ui, funds, selected);
-            }
+            action = funds_table(ui, funds, &visible_indices, selected, state);
+            ui.add_space(metrics::SPACE_2);
+            selected_fund_panel(ui, funds, selected);
         });
     action
 }
@@ -130,7 +116,7 @@ pub fn handle_keyboard(
 fn filters(ui: &mut egui::Ui, funds: &[Fund], state: &mut EtfsState) {
     ui.horizontal_wrapped(|ui| {
         ui.label("Filter");
-        let search_width = (ui.available_width() * 0.28).clamp(220.0, 380.0);
+        let search_width = metrics::fit_width(ui.available_width(), 320.0, 180.0, 380.0);
         ui.add_sized(
             [search_width, 20.0],
             egui::TextEdit::singleline(&mut state.search).hint_text("ticker / name / isin"),
@@ -172,37 +158,60 @@ fn funds_table(
 ) -> Option<EtfsAction> {
     let mut action = None;
     let table_height = (ui.available_height() - 24.0).clamp(280.0, 620.0);
-    TableBuilder::new(ui)
+    let compact = ui.available_width() < 1160.0;
+    let mut table = TableBuilder::new(ui)
         .id_salt("etfs_fund_table")
         .striped(true)
         .resizable(true)
         .auto_shrink(false)
-        .max_scroll_height(table_height)
-        .column(Column::initial(88.0).at_least(76.0))
-        .column(Column::initial(300.0).at_least(220.0).clip(true))
-        .column(Column::initial(110.0).at_least(88.0))
-        .column(Column::initial(116.0).at_least(100.0))
-        .column(Column::initial(190.0).at_least(140.0).clip(true))
-        .column(Column::initial(78.0).at_least(64.0))
-        .column(Column::initial(110.0).at_least(88.0))
-        .column(Column::initial(148.0).at_least(110.0).clip(true))
-        .column(Column::initial(112.0).at_least(92.0))
-        .column(Column::initial(130.0).at_least(108.0))
-        .column(Column::remainder().at_least(104.0))
+        .max_scroll_height(table_height);
+
+    if compact {
+        table = table
+            .column(Column::initial(88.0).at_least(76.0))
+            .column(Column::remainder().at_least(220.0).clip(true))
+            .column(Column::initial(116.0).at_least(100.0))
+            .column(Column::initial(112.0).at_least(92.0))
+            .column(Column::initial(130.0).at_least(108.0));
+    } else {
+        table = table
+            .column(Column::initial(88.0).at_least(76.0))
+            .column(Column::initial(300.0).at_least(220.0).clip(true))
+            .column(Column::initial(116.0).at_least(100.0))
+            .column(Column::initial(112.0).at_least(92.0))
+            .column(Column::initial(130.0).at_least(108.0))
+            .column(Column::initial(110.0).at_least(88.0))
+            .column(Column::initial(190.0).at_least(140.0).clip(true))
+            .column(Column::initial(78.0).at_least(64.0))
+            .column(Column::initial(110.0).at_least(88.0))
+            .column(Column::initial(148.0).at_least(110.0).clip(true))
+            .column(Column::remainder().at_least(104.0));
+    }
+
+    table
         .header(18.0, |mut header| {
             header.col(|ui| sortable_header_cell(ui, &mut state.table, COL_TICKER, "Ticker"));
             header.col(|ui| header_cell(ui, "Fund name"));
-            header.col(|ui| sortable_header_cell(ui, &mut state.table, COL_PROVIDER, "Provider"));
             header.col(|ui| header_cell(ui, "ISIN"));
-            header.col(|ui| header_cell(ui, "Strategy"));
-            header.col(|ui| sortable_header_cell(ui, &mut state.table, COL_OCF_TER, "OCF/TER"));
-            header.col(|ui| header_cell(ui, "Dist. freq"));
-            header.col(|ui| header_cell(ui, "Replication/type"));
             header.col(|ui| sortable_header_cell(ui, &mut state.table, COL_STATUS, "Status"));
-            header.col(|ui| {
-                sortable_header_cell(ui, &mut state.table, COL_LAST_REFRESHED, "Last refreshed");
-            });
             header.col(|ui| header_cell(ui, "Source"));
+            if !compact {
+                header.col(|ui| {
+                    sortable_header_cell(ui, &mut state.table, COL_PROVIDER, "Provider");
+                });
+                header.col(|ui| header_cell(ui, "Strategy"));
+                header.col(|ui| sortable_header_cell(ui, &mut state.table, COL_OCF_TER, "OCF/TER"));
+                header.col(|ui| header_cell(ui, "Dist. freq"));
+                header.col(|ui| header_cell(ui, "Replication/type"));
+                header.col(|ui| {
+                    sortable_header_cell(
+                        ui,
+                        &mut state.table,
+                        COL_LAST_REFRESHED,
+                        "Last refreshed",
+                    );
+                });
+            }
         })
         .body(|mut body| {
             for index in visible_indices {
@@ -310,32 +319,34 @@ fn funds_table(
                         ui.label(&fund.name);
                     });
                     row.col(|ui| {
-                        ui.label(&fund.provider);
-                    });
-                    row.col(|ui| {
                         ui.monospace(&fund.isin);
-                    });
-                    row.col(|ui| {
-                        ui.label(&fund.strategy);
-                    });
-                    row.col(|ui| {
-                        ui.label(format_pct(f64::from(fund.ocf_ter_pct)));
-                    });
-                    row.col(|ui| {
-                        ui.label(&fund.distribution_frequency);
-                    });
-                    row.col(|ui| {
-                        ui.label(&fund.replication);
                     });
                     row.col(|ui| {
                         ui.label(&fund.status);
                     });
                     row.col(|ui| {
-                        ui.label(&fund.last_refreshed);
-                    });
-                    row.col(|ui| {
                         ui.monospace(format_source(&fund.source));
                     });
+                    if !compact {
+                        row.col(|ui| {
+                            ui.label(&fund.provider);
+                        });
+                        row.col(|ui| {
+                            ui.label(&fund.strategy);
+                        });
+                        row.col(|ui| {
+                            ui.label(format_pct(f64::from(fund.ocf_ter_pct)));
+                        });
+                        row.col(|ui| {
+                            ui.label(&fund.distribution_frequency);
+                        });
+                        row.col(|ui| {
+                            ui.label(&fund.replication);
+                        });
+                        row.col(|ui| {
+                            ui.label(&fund.last_refreshed);
+                        });
+                    }
                 });
             }
         });
@@ -415,7 +426,6 @@ fn filter_label(value: &str) -> &str {
 }
 
 fn selected_fund_panel(ui: &mut egui::Ui, funds: &[Fund], selected: &SelectedInstrument) {
-    ui.set_min_width(280.0);
     ui.label(egui::RichText::new("Selected fund").strong());
     let Some(fund_id) = selected.fund_id.as_deref() else {
         ui.label("Selected: -");
