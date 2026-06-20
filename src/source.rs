@@ -5,6 +5,33 @@ pub enum SourceSelection {
     Specific(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DataKind {
+    Price,
+    Nav,
+    Holdings,
+    Distributions,
+    Facts,
+    Documents,
+    Fx,
+    Derived,
+}
+
+impl DataKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Price => "price",
+            Self::Nav => "nav",
+            Self::Holdings => "holdings",
+            Self::Distributions => "distributions",
+            Self::Facts => "facts",
+            Self::Documents => "documents",
+            Self::Fx => "fx",
+            Self::Derived => "derived",
+        }
+    }
+}
+
 impl SourceSelection {
     pub fn label(&self) -> String {
         match self {
@@ -90,6 +117,38 @@ impl SourceAvailability {
             SourceResolutionStatus::Missing => "SOURCE: missing",
         }
     }
+
+    pub fn effective_label(&self) -> String {
+        match (&self.status, self.effective_source.as_deref()) {
+            (SourceResolutionStatus::Selected, Some(source)) => crate::format::fmt_source(source),
+            (SourceResolutionStatus::Fallback, Some(source)) => {
+                format!("{} fallback", crate::format::fmt_source(source))
+            }
+            (SourceResolutionStatus::Missing, _) | (_, None) => "SRC: missing".to_owned(),
+        }
+    }
+
+    pub fn tooltip(&self, kind: DataKind) -> String {
+        let requested = self.requested_source.label();
+        let effective = self
+            .effective_source
+            .as_deref()
+            .map(crate::format::fmt_source)
+            .unwrap_or_else(|| "SRC: -".to_owned());
+        let available = if self.available_sources.is_empty() {
+            "-".to_owned()
+        } else {
+            self.available_sources.join(", ")
+        };
+        format!(
+            "Kind: {}\nRequested: {}\nEffective: {}\nAvailable: {}\n{}",
+            kind.as_str(),
+            requested,
+            effective,
+            available,
+            self.status_label()
+        )
+    }
 }
 
 pub fn resolve_source_selection(
@@ -143,9 +202,44 @@ pub fn resolve_source_selection(
     }
 }
 
+pub fn mock_available_sources_for(
+    subject: &crate::domain::AnalysisSubject,
+    kind: DataKind,
+) -> (Vec<String>, &'static str) {
+    use crate::domain::AnalysisSubject;
+
+    let sources = match kind {
+        DataKind::Price => match subject {
+            AnalysisSubject::FundListing { listing_id, .. }
+                if listing_id.contains("jepg") || listing_id.contains("jegp") =>
+            {
+                vec!["seed", "yfinance"]
+            }
+            AnalysisSubject::FundListing { .. } => vec!["seed", "stooq", "yfinance"],
+            AnalysisSubject::Holding { .. } => vec!["yfinance"],
+            AnalysisSubject::WorkspacePortfolio(_) => vec!["seed", "derived"],
+            AnalysisSubject::Fund(_)
+            | AnalysisSubject::Cash(_)
+            | AnalysisSubject::SyntheticModel(_) => {
+                vec!["seed"]
+            }
+        },
+        DataKind::Nav => vec!["issuer", "seed"],
+        DataKind::Holdings => vec!["issuer", "seed"],
+        DataKind::Distributions => vec!["issuer", "seed"],
+        DataKind::Facts => vec!["issuer", "seed"],
+        DataKind::Documents => vec!["issuer", "seed"],
+        DataKind::Fx => vec!["seed", "mock"],
+        DataKind::Derived => vec!["derived", "seed"],
+    };
+
+    (sources.into_iter().map(str::to_owned).collect(), "seed")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::AnalysisSubject;
 
     #[test]
     fn uses_specific_source_when_available() {
@@ -179,5 +273,23 @@ mod tests {
         let policy = SourcePolicy::Specific("issuer".to_owned());
 
         assert_eq!(SourcePolicy::decode(&policy.encode()), Some(policy));
+    }
+
+    #[test]
+    fn labels_normal_fallback_without_missing_error() {
+        let subject = AnalysisSubject::FundListing {
+            fund_id: "fund-jepg".to_owned(),
+            listing_id: "listing-jepg".to_owned(),
+        };
+        let (available, canonical) = mock_available_sources_for(&subject, DataKind::Price);
+        let resolved = resolve_source_selection(
+            &available,
+            &SourceSelection::Specific("stooq".to_owned()),
+            Some(canonical),
+        );
+
+        assert_eq!(resolved.status, SourceResolutionStatus::Fallback);
+        assert_eq!(resolved.effective_source.as_deref(), Some("seed"));
+        assert!(resolved.effective_label().contains("fallback"));
     }
 }

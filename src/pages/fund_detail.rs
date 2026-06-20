@@ -94,23 +94,49 @@ pub fn render(
 
             overview(ui, fund);
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.set_min_width(310.0);
-                    listings_table(ui, fund, selected_listing_id.as_deref(), &mut next_listing);
-                    ui.add_space(8.0);
-                    freshness_panel(ui, fund, snapshot);
-                    ui.add_space(8.0);
-                    compact_documents_panel(ui, &snapshot.documents, fund);
+            let content_width = ui.available_width();
+            if content_width >= 1120.0 {
+                let side_width = (content_width * 0.30).clamp(340.0, 480.0);
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(side_width, ui.available_height()),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            listings_table(ui, fund, selected_listing_id.as_deref(), &mut next_listing);
+                            ui.add_space(8.0);
+                            freshness_panel(ui, fund, snapshot);
+                            ui.add_space(8.0);
+                            compact_documents_panel(ui, &snapshot.documents, fund);
+                        },
+                    );
+                    ui.separator();
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), ui.available_height()),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            tab_strip(ui, state);
+                            ui.add_space(6.0);
+                            action = tab_content(
+                                ui,
+                                state.tab,
+                                fund,
+                                selected_listing_id.as_deref(),
+                                snapshot,
+                            );
+                        },
+                    );
                 });
+            } else {
+                listings_table(ui, fund, selected_listing_id.as_deref(), &mut next_listing);
+                ui.add_space(8.0);
+                freshness_panel(ui, fund, snapshot);
+                ui.add_space(8.0);
+                compact_documents_panel(ui, &snapshot.documents, fund);
                 ui.separator();
-                ui.vertical(|ui| {
-                    tab_strip(ui, state);
-                    ui.add_space(6.0);
-                    action =
-                        tab_content(ui, state.tab, fund, selected_listing_id.as_deref(), snapshot);
-                });
-            });
+                tab_strip(ui, state);
+                ui.add_space(6.0);
+                action = tab_content(ui, state.tab, fund, selected_listing_id.as_deref(), snapshot);
+            }
         });
 
     if let Some((fund_id, listing_id)) = next_listing {
@@ -189,6 +215,7 @@ fn overview(ui: &mut egui::Ui, fund: &Fund) {
     ui.label(egui::RichText::new("Reference data").strong());
     egui::Grid::new("fund_detail_overview")
         .num_columns(4)
+        .min_col_width((ui.available_width() / 5.8).clamp(128.0, 220.0))
         .striped(true)
         .show(ui, |ui| {
             ui.label("Name");
@@ -249,6 +276,7 @@ fn listings_table(
         .id_salt("fund_detail_listings")
         .striped(true)
         .resizable(true)
+        .auto_shrink(false)
         .max_scroll_height(150.0)
         .column(Column::initial(76.0).at_least(60.0))
         .column(Column::initial(74.0).at_least(62.0))
@@ -333,6 +361,7 @@ fn selected_listing_panel(ui: &mut egui::Ui, fund: &Fund, selected_listing_id: O
     ui.label(egui::RichText::new("Selected listing context").strong());
     egui::Grid::new("fund_detail_listing_context")
         .num_columns(4)
+        .min_col_width((ui.available_width() / 5.2).clamp(112.0, 190.0))
         .striped(true)
         .show(ui, |ui| {
             ui.label("Ticker");
@@ -357,6 +386,7 @@ fn freshness_panel(ui: &mut egui::Ui, fund: &Fund, snapshot: &DashboardSnapshot)
 
     egui::Grid::new("fund_detail_freshness")
         .num_columns(2)
+        .min_col_width((ui.available_width() * 0.36).clamp(120.0, 190.0))
         .striped(true)
         .show(ui, |ui| {
             ui.label("Fund");
@@ -400,6 +430,7 @@ fn related_position(ui: &mut egui::Ui, positions: &[Position], fund: &Fund, base
     {
         egui::Grid::new("fund_detail_position")
             .num_columns(4)
+            .min_col_width((ui.available_width() / 5.2).clamp(120.0, 200.0))
             .striped(true)
             .show(ui, |ui| {
                 ui.label("Units");
@@ -486,7 +517,8 @@ fn inline_listing_plot(
     }
 
     Plot::new("fund_detail_price_nav_plot")
-        .height(220.0)
+        .width(ui.available_width())
+        .height((ui.available_height() * 0.40).clamp(240.0, 380.0))
         .allow_scroll(false)
         .show(ui, |plot_ui| {
             if let Some(series) = price {

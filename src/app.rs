@@ -29,7 +29,9 @@ use crate::pages::{
     dividends, documents, etfs, exposure, fund_detail, hierarchy as hierarchy_page, holdings, jobs,
     portfolio, settings, spreads,
 };
-use crate::source::SourcePolicy;
+use crate::source::{
+    DataKind, SourcePolicy, SourceSelection, mock_available_sources_for, resolve_source_selection,
+};
 use crate::timeseries::TimeSeriesKind;
 use crate::ui_state::LayoutState;
 use eframe::egui;
@@ -46,6 +48,28 @@ enum AppAction {
     ClearRowOverrides(String),
     Feedback(String),
     Back,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CopyPayload {
+    label: String,
+    text: String,
+}
+
+impl CopyPayload {
+    fn new(label: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            text: text.into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SubjectContext {
+    subject: AnalysisSubject,
+    label: String,
+    tooltip: String,
 }
 
 pub struct MimerApp {
@@ -113,7 +137,12 @@ impl MimerApp {
         if let Some(preferences) = preferences {
             preferences.apply(&mut settings, &mut layout);
         }
-        configure_context(&cc.egui_ctx, settings.theme, settings.density);
+        configure_context(
+            &cc.egui_ctx,
+            settings.theme,
+            settings.density,
+            settings.zoom_factor,
+        );
 
         Self {
             egui_ctx: cc.egui_ctx.clone(),
@@ -273,6 +302,269 @@ impl MimerApp {
         }
     }
 
+    fn zoom_in(&mut self) {
+        self.settings.zoom_in();
+        self.egui_ctx.set_zoom_factor(self.settings.zoom_factor);
+        self.command_feedback = format!("VIEW: zoom {}%", self.settings.zoom_percent());
+    }
+
+    fn zoom_out(&mut self) {
+        self.settings.zoom_out();
+        self.egui_ctx.set_zoom_factor(self.settings.zoom_factor);
+        self.command_feedback = format!("VIEW: zoom {}%", self.settings.zoom_percent());
+    }
+
+    fn reset_zoom(&mut self) {
+        self.settings.reset_zoom();
+        self.egui_ctx.set_zoom_factor(self.settings.zoom_factor);
+        self.command_feedback = "VIEW: zoom reset to 100%".to_owned();
+    }
+
+    fn copy_to_clipboard(&mut self, payload: CopyPayload) -> CommandOutcome {
+        self.egui_ctx.copy_text(payload.text);
+        CommandOutcome::Copied(payload.label)
+    }
+
+    fn copy_selected_payload(&self) -> Option<CopyPayload> {
+        let snapshot = self.snapshot.as_loaded()?;
+
+        match self.page {
+            Page::Portfolio => {
+                if let Some(cell) = self.portfolio.table.selected_cell.as_ref() {
+                    return Some(CopyPayload::new(
+                        cell.display_value.clone(),
+                        cell.raw_value.clone(),
+                    ));
+                }
+                if let Some(position) = self
+                    .portfolio
+                    .table
+                    .selected_index()
+                    .and_then(|index| snapshot.positions.get(index))
+                {
+                    return Some(CopyPayload::new(
+                        format!("row {}", position.ticker),
+                        portfolio_row_copy_text(
+                            position,
+                            &snapshot.portfolio_summary.base_currency,
+                        ),
+                    ));
+                }
+            }
+            Page::Etfs => {
+                if let Some(fund) = self
+                    .etfs
+                    .table
+                    .selected_index()
+                    .and_then(|index| snapshot.funds.get(index))
+                {
+                    return Some(CopyPayload::new(
+                        fund.listings
+                            .first()
+                            .map(|listing| listing.ticker.clone())
+                            .unwrap_or_else(|| fund.isin.clone()),
+                        fund_row_copy_text(fund),
+                    ));
+                }
+            }
+            Page::Documents | Page::DocumentViewer => {
+                if let Some(document) = self
+                    .documents
+                    .table
+                    .selected_index()
+                    .and_then(|index| snapshot.documents.get(index))
+                {
+                    return Some(CopyPayload::new(
+                        format!("document {}", document.ticker),
+                        document_row_copy_text(document),
+                    ));
+                }
+            }
+            Page::Jobs => {
+                if let Some(run) = self
+                    .jobs
+                    .runs_table
+                    .selected_index()
+                    .and_then(|index| snapshot.job_runs.get(index))
+                {
+                    return Some(CopyPayload::new(
+                        format!("job run {}", run.id),
+                        job_run_copy_text(run),
+                    ));
+                }
+                if let Some(job) = self
+                    .jobs
+                    .scheduled_table
+                    .selected_index()
+                    .and_then(|index| snapshot.scheduled_jobs.get(index))
+                {
+                    return Some(CopyPayload::new(
+                        format!("job {}", job.name),
+                        scheduled_job_copy_text(job),
+                    ));
+                }
+            }
+            Page::Charts => {
+                if let Some(request) = self.charts.active_plot.as_ref() {
+                    return Some(CopyPayload::new(
+                        request.label.clone(),
+                        request.label.clone(),
+                    ));
+                }
+            }
+            Page::Hierarchy
+            | Page::FundDetail
+            | Page::AddInstrument
+            | Page::Dividends
+            | Page::Holdings
+            | Page::Exposure
+            | Page::Alerts
+            | Page::Analytics
+            | Page::Curves
+            | Page::Compare
+            | Page::Spreads
+            | Page::Diffs
+            | Page::Settings => {}
+        }
+
+        selected_subject_payload(snapshot)
+    }
+
+    fn copy_active_payload(&self) -> Option<CopyPayload> {
+        let active = self.active_subject_context()?;
+        Some(CopyPayload::new(active.label.clone(), active.label))
+    }
+
+    fn active_subject_context(&self) -> Option<SubjectContext> {
+        let snapshot = self.snapshot.as_loaded()?;
+        match self.page {
+            Page::Portfolio => Some(SubjectContext {
+                subject: AnalysisSubject::WorkspacePortfolio(snapshot.workspace.id.clone()),
+                label: snapshot.workspace.name.clone(),
+                tooltip: format!(
+                    "Active: workspace portfolio\nBase: {}\nValue: {}",
+                    snapshot.portfolio_summary.base_currency,
+                    crate::format::fmt_money(
+                        &snapshot.portfolio_summary.base_currency,
+                        snapshot.portfolio_summary.total_value,
+                    )
+                ),
+            }),
+            Page::Charts => self.charts.active_plot.as_ref().map(|request| {
+                let label = charts_page::subject_label(snapshot, &request.subject);
+                SubjectContext {
+                    subject: request.subject.clone(),
+                    label,
+                    tooltip: format!(
+                        "Active chart subject\nSeries: {}\nPlot: {}\nRange: {}",
+                        request.series_kind.as_str(),
+                        request.label,
+                        request.options.range.as_str(),
+                    ),
+                }
+            }),
+            Page::Documents | Page::DocumentViewer => {
+                if let Some(document) = self
+                    .documents
+                    .table
+                    .selected_index()
+                    .and_then(|index| snapshot.documents.get(index))
+                {
+                    return Some(SubjectContext {
+                        subject: AnalysisSubject::Fund(document.fund_id.clone()),
+                        label: format!("{} {}", document.ticker, document.document_type),
+                        tooltip: format!(
+                            "Active document\nDate: {}\nStatus: {}\nSource: {}",
+                            document.latest_date,
+                            document.status,
+                            crate::format::fmt_source(&document.source),
+                        ),
+                    });
+                }
+                active_from_selected(snapshot)
+            }
+            Page::FundDetail
+            | Page::Etfs
+            | Page::Hierarchy
+            | Page::Dividends
+            | Page::Holdings
+            | Page::Exposure
+            | Page::Alerts
+            | Page::Analytics
+            | Page::Curves
+            | Page::Compare
+            | Page::Spreads
+            | Page::Jobs
+            | Page::Diffs
+            | Page::Settings
+            | Page::AddInstrument => active_from_selected(snapshot),
+        }
+        .or_else(|| {
+            Some(SubjectContext {
+                subject: AnalysisSubject::WorkspacePortfolio(snapshot.workspace.id.clone()),
+                label: snapshot.workspace.name.clone(),
+                tooltip: "Active: workspace portfolio".to_owned(),
+            })
+        })
+    }
+
+    fn active_plot_request(&self) -> Option<PlotRequest> {
+        let active = self.active_subject_context()?;
+        let series_kind = match &active.subject {
+            AnalysisSubject::WorkspacePortfolio(_) => TimeSeriesKind::PortfolioValue,
+            AnalysisSubject::Fund(_)
+            | AnalysisSubject::FundListing { .. }
+            | AnalysisSubject::Holding { .. }
+            | AnalysisSubject::Cash(_)
+            | AnalysisSubject::SyntheticModel(_) => TimeSeriesKind::Price,
+        };
+        Some(PlotRequest::new(
+            active.subject,
+            series_kind,
+            format!("{} {}", active.label, series_kind.as_str()),
+        ))
+    }
+
+    fn active_source_summary(&self) -> Option<String> {
+        let active = self.active_subject_context()?;
+        let kind = self.active_data_kind();
+        let (available, canonical) = mock_available_sources_for(&active.subject, kind);
+        let resolved =
+            resolve_source_selection(&available, &SourceSelection::Canonical, Some(canonical));
+        Some(format!(
+            "{} | {} | {}",
+            kind.as_str(),
+            resolved.effective_label(),
+            resolved.status_label()
+        ))
+    }
+
+    fn active_data_kind(&self) -> DataKind {
+        match self.page {
+            Page::Documents | Page::DocumentViewer => DataKind::Documents,
+            Page::Holdings => DataKind::Holdings,
+            Page::Dividends => DataKind::Distributions,
+            Page::Charts => self
+                .charts
+                .active_plot
+                .as_ref()
+                .map(|request| data_kind_for_series(request.series_kind))
+                .unwrap_or(DataKind::Price),
+            Page::Analytics | Page::Compare | Page::Spreads => DataKind::Derived,
+            Page::Curves => DataKind::Fx,
+            Page::FundDetail
+            | Page::Portfolio
+            | Page::Etfs
+            | Page::Hierarchy
+            | Page::Exposure
+            | Page::Alerts
+            | Page::Jobs
+            | Page::Diffs
+            | Page::Settings
+            | Page::AddInstrument => DataKind::Facts,
+        }
+    }
+
     fn handle_table_keyboard(&mut self, ctx: &egui::Context) {
         let mut pending_page = None;
         let mut feedback = None;
@@ -371,6 +663,25 @@ impl MimerApp {
         if consume_shortcut(ui.ctx(), egui::Key::K) {
             self.focus_command_next_frame = true;
             self.command_feedback = "CMD: focus command".to_owned();
+        }
+        if consume_shortcut(ui.ctx(), egui::Key::Plus)
+            || consume_shortcut(ui.ctx(), egui::Key::Equals)
+        {
+            self.zoom_in();
+        }
+        if consume_shortcut(ui.ctx(), egui::Key::Minus) {
+            self.zoom_out();
+        }
+        if consume_shortcut(ui.ctx(), egui::Key::Num0) {
+            self.reset_zoom();
+        }
+        if !ui.ctx().text_edit_focused() && consume_shortcut(ui.ctx(), egui::Key::C) {
+            let outcome = self
+                .copy_selected_payload()
+                .or_else(|| self.copy_active_payload())
+                .map(|payload| self.copy_to_clipboard(payload))
+                .unwrap_or_else(|| CommandOutcome::Error("nothing selected to copy".to_owned()));
+            self.command_feedback = outcome.feedback();
         }
         if ui
             .ctx()
@@ -601,6 +912,27 @@ impl MimerApp {
                     self.command_feedback = "SETTINGS: theme changed to Dark".to_owned();
                     ui.close();
                 }
+                ui.separator();
+                if ui
+                    .button("Zoom In")
+                    .on_hover_text("Ctrl/Cmd++ or Ctrl/Cmd+=")
+                    .clicked()
+                {
+                    self.zoom_in();
+                    ui.close();
+                }
+                if ui.button("Zoom Out").on_hover_text("Ctrl/Cmd+-").clicked() {
+                    self.zoom_out();
+                    ui.close();
+                }
+                if ui
+                    .button("Reset Zoom")
+                    .on_hover_text("Ctrl/Cmd+0")
+                    .clicked()
+                {
+                    self.reset_zoom();
+                    ui.close();
+                }
                 if ui.button("Reset Layout").clicked() {
                     self.layout = LayoutState::default();
                     self.command_feedback = "DONE reset layout".to_owned();
@@ -761,6 +1093,7 @@ impl MimerApp {
 
     fn context_strip(&mut self, ui: &mut egui::Ui) {
         let mut nav_action = None;
+        let active_context = self.active_subject_context();
         ui.horizontal(|ui| {
             if ui
                 .add_enabled(self.navigation.can_go_back(), egui::Button::new("<"))
@@ -787,8 +1120,15 @@ impl MimerApp {
                 Some(snapshot) => {
                     ui.monospace(format!("WS: {}", snapshot.workspace.name));
                     ui.separator();
+                    if let Some(active) = active_context.as_ref() {
+                        ui.monospace(format!("Active: {}", active.label))
+                            .on_hover_text(&active.tooltip)
+                            .on_hover_cursor(egui::CursorIcon::Help);
+                        ui.separator();
+                    }
                     ui.monospace(snapshot.selected_context_label())
-                        .on_hover_text(snapshot.selected_subject_tooltip());
+                        .on_hover_text(snapshot.selected_subject_tooltip())
+                        .on_hover_cursor(egui::CursorIcon::Help);
                     ui.separator();
                     ui.monospace(format!("Page: {}", self.page.label()));
                     if !snapshot.selected.is_empty() && ui.button("Clear").clicked() {
@@ -836,6 +1176,9 @@ impl MimerApp {
                 )
             })
             .unwrap_or(("-", "MOCK", "-", "-"));
+        let source_summary = self
+            .active_source_summary()
+            .unwrap_or_else(|| self.settings.source_policy.label());
 
         ui.horizontal(|ui| {
             ui.monospace(format!("WS: {workspace}"));
@@ -856,6 +1199,13 @@ impl MimerApp {
             ui.monospace(format!("{running_jobs} jobs running"));
             ui.separator();
             ui.monospace(self.settings.source_policy.label());
+            ui.separator();
+            ui.monospace(source_summary)
+                .on_hover_text("Active view source availability and fallback state")
+                .on_hover_cursor(egui::CursorIcon::Help);
+            ui.separator();
+            ui.monospace(format!("Zoom: {}%", self.settings.zoom_percent()))
+                .on_hover_text("View zoom. Use View menu or Ctrl/Cmd + +, -, 0.");
             ui.separator();
             let history_label = if self.command_history.is_empty() {
                 "cmd hist 0".to_owned()
@@ -1373,6 +1723,8 @@ impl MimerApp {
                             ("select JEPG", "select instrument by ticker"),
                             ("goto jobs", "open a page"),
                             ("plot portfolio", "chart portfolio value"),
+                            ("plot active", "chart the active page subject"),
+                            ("plot selected", "chart the selected subject"),
                             ("plot VUSA", "chart selected listing price"),
                             ("plot nav vs price VUSA", "chart NAV with price overlay"),
                             ("plot VUSA vs ISF", "open Charts with comparison overlay"),
@@ -1383,14 +1735,27 @@ impl MimerApp {
                             ("clear overlays", "remove chart overlays"),
                             ("compare VUSA ISF", "open Compare page"),
                             ("diff VUSA holdings", "open Changes for mock diff topic"),
+                            ("copy active", "copy active subject label"),
+                            ("copy selected", "copy selected row/cell/subject payload"),
+                            ("Ctrl/Cmd+C", "copy selected row/cell or active subject"),
+                            ("open active", "open the active page subject"),
+                            ("open selected", "open selected subject/document when available"),
                             ("open document", "open selected document inside Mimer"),
+                            ("source / sources", "show active source availability/fallback"),
+                            ("zoom in / zoom out / zoom reset", "adjust app zoom"),
+                            ("Ctrl/Cmd++ / - / 0", "zoom shortcuts"),
                             ("show overrides", "open Analytics override list"),
                             ("clear override(s)", "clear selected row or all overrides"),
                             ("diagnostics", "open Analytics diagnostics"),
                             ("back / forward / home", "navigate stack"),
                             ("refresh", "reload mock snapshot"),
                             ("legend", "open data status legend"),
-                            ("right-click rows", "context menus on Portfolio, ETFs, Documents, Jobs, Alerts"),
+                            (
+                                "right-click rows",
+                                "context menus on Portfolio, ETFs, Documents, Jobs, Alerts",
+                            ),
+                            ("editable cells", "hover shows edit cursor and override tooltip"),
+                            ("date fields", "YYYY-MM-DD input; native DatePickerButton unavailable in current egui_extras"),
                             ("double-click document", "open in-app document viewer"),
                             (
                                 "toggle inspector/nav/context/status",
@@ -1404,7 +1769,9 @@ impl MimerApp {
                         }
                     });
                 ui.separator();
+                ui.label("Active subject drives page-level actions; selected row/cell drives copy/open/plot selected actions.");
                 ui.label("Overrides are local GUI state. Refresh replays them into effective data; clear commands explicitly remove them.");
+                ui.label("Source fallback is normal mock behavior: unavailable selected sources fall back visibly to canonical/default.");
             });
     }
 
@@ -2094,6 +2461,14 @@ impl MimerApp {
                 self.open_plot(request);
                 CommandOutcome::Plot(feedback_label)
             }
+            CommandAction::PlotActive => {
+                let Some(request) = self.active_plot_request() else {
+                    return CommandOutcome::Error("no active subject".to_owned());
+                };
+                let label = request.label.clone();
+                self.open_plot(request);
+                CommandOutcome::Plot(label)
+            }
             CommandAction::PlotPortfolio { series_kind } => {
                 let Some(snapshot) = self.snapshot.as_loaded() else {
                     return CommandOutcome::Error("no data loaded".to_owned());
@@ -2126,6 +2501,39 @@ impl MimerApp {
             CommandAction::ShowLegend => {
                 self.show_status_legend = true;
                 CommandOutcome::Legend
+            }
+            CommandAction::ShowSources => {
+                let summary = self
+                    .active_source_summary()
+                    .unwrap_or_else(|| "no active source context".to_owned());
+                CommandOutcome::Source(summary)
+            }
+            CommandAction::CopyActive => {
+                let Some(payload) = self.copy_active_payload() else {
+                    return CommandOutcome::Error("nothing active to copy".to_owned());
+                };
+                self.copy_to_clipboard(payload)
+            }
+            CommandAction::CopySelected => {
+                let Some(payload) = self.copy_selected_payload() else {
+                    return CommandOutcome::Error("nothing selected to copy".to_owned());
+                };
+                self.copy_to_clipboard(payload)
+            }
+            CommandAction::ZoomIn => {
+                self.settings.zoom_in();
+                self.egui_ctx.set_zoom_factor(self.settings.zoom_factor);
+                CommandOutcome::Zoom(self.settings.zoom_percent())
+            }
+            CommandAction::ZoomOut => {
+                self.settings.zoom_out();
+                self.egui_ctx.set_zoom_factor(self.settings.zoom_factor);
+                CommandOutcome::Zoom(self.settings.zoom_percent())
+            }
+            CommandAction::ZoomReset => {
+                self.settings.reset_zoom();
+                self.egui_ctx.set_zoom_factor(self.settings.zoom_factor);
+                CommandOutcome::Zoom(self.settings.zoom_percent())
             }
             CommandAction::ShowOverrides => {
                 self.page = Page::Analytics;
@@ -2205,6 +2613,17 @@ impl MimerApp {
                 } else {
                     CommandOutcome::Error("no selected instrument".to_owned())
                 }
+            }
+            CommandAction::OpenActive => {
+                let Some(active) = self.active_subject_context() else {
+                    return CommandOutcome::Error("no active subject".to_owned());
+                };
+                let page = page_for_subject(&active.subject);
+                self.open_navigation_entry(
+                    NavigationEntry::new(active.subject, active.label.clone(), page)
+                        .with_breadcrumbs(vec![active.label]),
+                );
+                CommandOutcome::Navigated(page)
             }
             CommandAction::OpenDocument => {
                 let Some(entry) = self.selected_document_entry() else {
@@ -2347,6 +2766,9 @@ fn settings_action_feedback(action: &settings::SettingsAction) -> String {
         settings::SettingsAction::SourcePolicyChanged(policy) => {
             format!("SETTINGS: source policy {}", policy.label())
         }
+        settings::SettingsAction::ZoomChanged(percent) => {
+            format!("VIEW: zoom {percent}%")
+        }
         settings::SettingsAction::PendingApplied => "SETTINGS: saved".to_owned(),
         settings::SettingsAction::PendingReverted => "SETTINGS: reverted".to_owned(),
     }
@@ -2390,6 +2812,112 @@ fn selection_label(
         .unwrap_or_else(|| fund_id.to_owned())
 }
 
+fn active_from_selected(snapshot: &DashboardSnapshot) -> Option<SubjectContext> {
+    let fund_id = snapshot.selected.fund_id.clone()?;
+    let listing_id = snapshot.selected.listing_id.clone();
+    let label = selection_label(snapshot, &fund_id, listing_id.as_deref());
+    let subject = match listing_id {
+        Some(listing_id) => AnalysisSubject::FundListing {
+            fund_id,
+            listing_id,
+        },
+        None => AnalysisSubject::Fund(fund_id),
+    };
+    Some(SubjectContext {
+        subject,
+        label,
+        tooltip: snapshot.selected_subject_tooltip(),
+    })
+}
+
+fn selected_subject_payload(snapshot: &DashboardSnapshot) -> Option<CopyPayload> {
+    if snapshot.selected.is_empty() {
+        return None;
+    }
+    let label = snapshot.selected_subject_label();
+    Some(CopyPayload::new(label.clone(), label))
+}
+
+fn portfolio_row_copy_text(position: &crate::domain::Position, base_currency: &str) -> String {
+    [
+        position.ticker.clone(),
+        position.isin.clone(),
+        position.name.clone(),
+        crate::format::fmt_money(base_currency, position.market_value),
+        crate::format::fmt_percent(position.portfolio_weight_pct),
+        crate::format::fmt_source(&position.source),
+    ]
+    .join("\t")
+}
+
+fn fund_row_copy_text(fund: &crate::domain::Fund) -> String {
+    let tickers = fund
+        .listings
+        .iter()
+        .map(|listing| listing.ticker.as_str())
+        .collect::<Vec<_>>()
+        .join("/");
+    [
+        tickers,
+        fund.isin.clone(),
+        fund.name.clone(),
+        fund.provider.clone(),
+        crate::format::fmt_source(&fund.source),
+    ]
+    .join("\t")
+}
+
+fn document_row_copy_text(document: &crate::domain::DocumentSnapshot) -> String {
+    [
+        document.ticker.clone(),
+        document.document_type.clone(),
+        document.latest_date.clone(),
+        crate::format::fmt_status(&document.status),
+        documents::document_mock_uri(document),
+        document.content_hash_change.clone(),
+    ]
+    .join("\t")
+}
+
+fn job_run_copy_text(run: &crate::domain::JobRun) -> String {
+    [
+        run.id.clone(),
+        run.job_type.clone(),
+        run.status.as_str().to_owned(),
+        run.started.clone(),
+        run.finished.clone().unwrap_or_else(|| "-".to_owned()),
+        run.message.clone(),
+    ]
+    .join("\t")
+}
+
+fn scheduled_job_copy_text(job: &crate::domain::ScheduledJob) -> String {
+    [
+        job.name.clone(),
+        job.job_type.clone(),
+        job.cron_schedule.clone(),
+        job.last_run.clone(),
+        job.next_run.clone(),
+        crate::pages::bool_text(job.active).to_owned(),
+    ]
+    .join("\t")
+}
+
+fn data_kind_for_series(series_kind: TimeSeriesKind) -> DataKind {
+    match series_kind {
+        TimeSeriesKind::Price | TimeSeriesKind::MarketValue => DataKind::Price,
+        TimeSeriesKind::Nav => DataKind::Nav,
+        TimeSeriesKind::Distribution => DataKind::Distributions,
+        TimeSeriesKind::FxRate => DataKind::Fx,
+        TimeSeriesKind::PortfolioValue
+        | TimeSeriesKind::PortfolioPnL
+        | TimeSeriesKind::ProjectedIncome
+        | TimeSeriesKind::CurvePoint
+        | TimeSeriesKind::Yield
+        | TimeSeriesKind::Custom => DataKind::Derived,
+    }
+}
+
 fn consume_shortcut(ctx: &egui::Context, key: egui::Key) -> bool {
     let shortcut = egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, key);
     ctx.input_mut(|input| input.consume_shortcut(&shortcut))
@@ -2431,6 +2959,7 @@ struct AppPreferences {
     density: Option<settings::DensityPreference>,
     theme: Option<settings::ThemePreference>,
     source_policy: Option<SourcePolicy>,
+    zoom_factor: Option<f32>,
 }
 
 impl AppPreferences {
@@ -2454,6 +2983,7 @@ impl AppPreferences {
             density: Some(settings.density),
             theme: Some(settings.theme),
             source_policy: Some(settings.source_policy.clone()),
+            zoom_factor: Some(settings.zoom_factor),
         }
     }
 
@@ -2479,6 +3009,9 @@ impl AppPreferences {
         if let Some(source_policy) = self.source_policy.clone() {
             settings.source_policy = source_policy;
         }
+        if let Some(zoom_factor) = self.zoom_factor {
+            settings.set_zoom_factor(zoom_factor);
+        }
     }
 
     fn encode(&self) -> String {
@@ -2500,6 +3033,8 @@ impl AppPreferences {
             self.source_policy
                 .as_ref()
                 .map(|value| format!("source_policy={}", value.encode())),
+            self.zoom_factor
+                .map(|value| format!("zoom_factor={:.2}", settings::clamp_zoom_factor(value))),
         ]
         .into_iter()
         .flatten()
@@ -2538,6 +3073,9 @@ impl AppPreferences {
                 "source_policy" => {
                     preferences.source_policy = SourcePolicy::decode(value.trim());
                 }
+                "zoom_factor" => {
+                    preferences.zoom_factor = value.trim().parse::<f32>().ok();
+                }
                 _ => {}
             }
         }
@@ -2560,7 +3098,12 @@ fn decode_bool(value: &str) -> Option<bool> {
 impl eframe::App for MimerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_refresh_worker();
-        configure_context(&self.egui_ctx, self.settings.theme, self.settings.density);
+        configure_context(
+            &self.egui_ctx,
+            self.settings.theme,
+            self.settings.density,
+            self.settings.zoom_factor,
+        );
         self.handle_shortcuts(ui);
         let workspace_before = self.selected_workspace_id.clone();
 
@@ -2588,15 +3131,19 @@ impl eframe::App for MimerApp {
             egui::Panel::left("mimer_left_navigation")
                 .default_size(164.0)
                 .min_size(140.0)
-                .max_size(230.0)
+                .max_size(280.0)
+                .resizable(true)
+                .show_separator_line(true)
                 .show_inside(ui, |ui| self.left_navigation(ui));
         }
 
         if self.layout.show_inspector {
             egui::Panel::right("mimer_right_inspector")
-                .default_size(260.0)
-                .min_size(210.0)
-                .max_size(360.0)
+                .default_size(320.0)
+                .min_size(260.0)
+                .max_size(560.0)
+                .resizable(true)
+                .show_separator_line(true)
                 .show_inside(ui, |ui| self.right_inspector(ui));
         }
 
@@ -2611,7 +3158,12 @@ impl eframe::App for MimerApp {
         if workspace_before != self.selected_workspace_id {
             self.refresh_data();
         }
-        configure_context(&self.egui_ctx, self.settings.theme, self.settings.density);
+        configure_context(
+            &self.egui_ctx,
+            self.settings.theme,
+            self.settings.density,
+            self.settings.zoom_factor,
+        );
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
@@ -2691,7 +3243,9 @@ fn configure_context(
     ctx: &egui::Context,
     theme: settings::ThemePreference,
     density: settings::DensityPreference,
+    zoom_factor: f32,
 ) {
+    ctx.set_zoom_factor(settings::clamp_zoom_factor(zoom_factor));
     ctx.set_theme(match theme {
         settings::ThemePreference::System => egui::ThemePreference::System,
         settings::ThemePreference::Light => egui::ThemePreference::Light,

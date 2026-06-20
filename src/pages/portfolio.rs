@@ -133,6 +133,7 @@ pub fn handle_keyboard(
 fn summary_grid(ui: &mut egui::Ui, summary: &PortfolioSummary) {
     egui::Grid::new("portfolio_summary_grid")
         .num_columns(4)
+        .min_col_width((ui.available_width() / 4.4).clamp(150.0, 240.0))
         .striped(true)
         .show(ui, |ui| {
             metric_cell(
@@ -177,9 +178,12 @@ fn position_filter(ui: &mut egui::Ui, state: &mut PortfolioState) {
     ui.horizontal(|ui| {
         ui.label("Filter");
         ui.add_sized(
-            [240.0, 20.0],
+            [(ui.available_width() * 0.28).clamp(220.0, 360.0), 20.0],
             egui::TextEdit::singleline(&mut state.table.filter)
                 .hint_text("ticker / name / isin / ccy"),
+        )
+        .on_hover_text(
+            "Filter the local portfolio table by ticker, name, ISIN, currency, status, or source.",
         );
         if ui.button("Clear").clicked() {
             state.table.filter.clear();
@@ -288,6 +292,7 @@ fn positions_table(
     let base_currency = summary.base_currency.clone();
     let visible_indices = visible_position_indices(positions, state);
     state.table.selection.retain_visible(&visible_indices);
+    let table_height = (ui.available_height() - 8.0).max(260.0);
 
     ui.label(
         egui::RichText::new(format!(
@@ -302,7 +307,8 @@ fn positions_table(
         .id_salt("portfolio_positions_table")
         .striped(true)
         .resizable(true)
-        .max_scroll_height(420.0)
+        .auto_shrink(false)
+        .max_scroll_height(table_height)
         .column(Column::initial(64.0).at_least(54.0))
         .column(Column::initial(260.0).at_least(180.0).clip(true))
         .column(Column::initial(118.0).at_least(100.0))
@@ -350,7 +356,9 @@ fn positions_table(
                     row.col(|ui| {
                         let is_selected = state.table.selection.is_selected(index)
                             || selected.fund_id.as_deref() == Some(&position.fund_id);
-                        let response = ui.selectable_label(is_selected, &position.ticker);
+                        let response = ui
+                            .selectable_label(is_selected, &position.ticker)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
                         if response.clicked() {
                             select_position(&position, selected, state, index);
                         }
@@ -360,6 +368,10 @@ fn positions_table(
                         }
                         response.context_menu(|ui| {
                             if ui.button("Open").clicked() {
+                                action = Some(open_position_action(workspace, &position));
+                                ui.close();
+                            }
+                            if ui.button("Make Active").clicked() {
                                 action = Some(open_position_action(workspace, &position));
                                 ui.close();
                             }
@@ -408,7 +420,7 @@ fn positions_table(
                                 action = Some(PortfolioAction::Navigate(Page::Compare));
                                 ui.close();
                             }
-                            if ui.button("Show Source").clicked() {
+                            if ui.button("Source").clicked() {
                                 ui.copy_text(format_source(&position.source));
                                 action = Some(PortfolioAction::Feedback(format!(
                                     "CMD: source {} {}",
@@ -417,8 +429,35 @@ fn positions_table(
                                 )));
                                 ui.close();
                             }
-                            if ui.button("Copy Row Label").clicked() {
-                                ui.copy_text(format!("{} {}", position.ticker, position.name));
+                            if ui.button("Copy Ticker").clicked() {
+                                ui.copy_text(position.ticker.clone());
+                                action = Some(PortfolioAction::Feedback(format!(
+                                    "COPIED: {}",
+                                    position.ticker
+                                )));
+                                ui.close();
+                            }
+                            if ui.button("Copy ISIN").clicked() {
+                                ui.copy_text(position.isin.clone());
+                                action = Some(PortfolioAction::Feedback(format!(
+                                    "COPIED: {}",
+                                    position.isin
+                                )));
+                                ui.close();
+                            }
+                            if ui.button("Copy Value").clicked() {
+                                let value = format_money(&base_currency, position.market_value);
+                                ui.copy_text(value.clone());
+                                action =
+                                    Some(PortfolioAction::Feedback(format!("COPIED: {value}")));
+                                ui.close();
+                            }
+                            if ui.button("Copy Row").clicked() {
+                                let row_text = position_copy_text(&position, &base_currency);
+                                ui.copy_text(row_text);
+                                action = Some(PortfolioAction::Feedback(
+                                    "COPIED: row summary".to_owned(),
+                                ));
                                 ui.close();
                             }
                         });
@@ -540,10 +579,12 @@ fn editable_number_cell(
         .edit
         .is_editing_cell(state.table.id, row_index, column)
     {
-        let response = ui.add_sized(
-            [72.0, 18.0],
-            egui::TextEdit::singleline(&mut state.table.edit.draft),
-        );
+        let response = ui
+            .add_sized(
+                [72.0, 18.0],
+                egui::TextEdit::singleline(&mut state.table.edit.draft),
+            )
+            .on_hover_cursor(egui::CursorIcon::Text);
         response.request_focus();
 
         if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
@@ -563,9 +604,16 @@ fn editable_number_cell(
     };
     let response = ui
         .add(egui::Label::new(display_value).sense(egui::Sense::click()))
-        .on_hover_text("Double-click to edit. Enter commits; Esc cancels.");
+        .on_hover_text("Editable cell. Click selects/copies this cell; double-click edits. Enter commits; Esc cancels.")
+        .on_hover_cursor(egui::CursorIcon::Cell);
     if response.clicked() {
         select_position(position, selected, state, row_index);
+        state.table.select_cell(
+            row_index,
+            column,
+            format_number(value, decimals),
+            format!("{:.*}", decimals, value),
+        );
     }
     if response.double_clicked() {
         select_position(position, selected, state, row_index);
@@ -647,6 +695,18 @@ fn plot_position(position: &Position, kind: TimeSeriesKind) -> PlotRequest {
         kind,
         format!("{} {}", position.ticker, kind.as_str()),
     )
+}
+
+fn position_copy_text(position: &Position, base_currency: &str) -> String {
+    [
+        position.ticker.clone(),
+        position.isin.clone(),
+        position.name.clone(),
+        format_money(base_currency, position.market_value),
+        format_pct(position.portfolio_weight_pct),
+        format_source(&position.source),
+    ]
+    .join("\t")
 }
 
 fn select_position(

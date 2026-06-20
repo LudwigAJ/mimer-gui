@@ -4,9 +4,12 @@ use crate::charts::{
 };
 use crate::domain::AnalysisSubject;
 use crate::pages::{format_number, format_source, page_heading};
-use crate::source::{SourceSelection, resolve_source_selection};
+use crate::source::{
+    DataKind, SourceSelection, mock_available_sources_for, resolve_source_selection,
+};
 use crate::table_state::{SortSpec, TableState};
 use crate::timeseries::{TimeSeries, TimeSeriesKind, TimeSeriesPoint, find_series};
+use crate::ui::grid_helpers::{KvRow, kv_grid};
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
 use egui_plot::{Line, Plot, PlotPoints};
@@ -279,23 +282,27 @@ fn source_selector(
     request: &PlotRequest,
     snapshot: &DashboardSnapshot,
 ) {
-    let available_sources = available_sources_for_request(request, &snapshot.time_series);
+    let kind = data_kind_for_series(request.series_kind);
+    let (mut available_sources, canonical_fallback) =
+        mock_available_sources_for(&request.subject, kind);
+    available_sources.extend(available_sources_for_request(
+        request,
+        &snapshot.time_series,
+    ));
+    available_sources.sort();
+    available_sources.dedup();
     let canonical = plot_series_for_request(request, &snapshot.time_series)
         .first()
-        .map(|series| series.source.as_str());
+        .map(|series| series.source.as_str())
+        .or(Some(canonical_fallback));
     let resolution =
         resolve_source_selection(&available_sources, &state.source_selection, canonical);
 
     ui.label("Source");
     if resolution.available_sources.len() <= 1 {
-        ui.monospace(
-            resolution
-                .effective_source
-                .as_deref()
-                .map(format_source)
-                .unwrap_or_else(|| "SRC: -".to_owned()),
-        )
-        .on_hover_text(resolution.status_label());
+        ui.monospace(resolution.effective_label())
+            .on_hover_text(resolution.tooltip(kind))
+            .on_hover_cursor(egui::CursorIcon::Help);
     } else {
         egui::ComboBox::from_id_salt("charts_source_selection")
             .selected_text(state.source_selection.label())
@@ -313,7 +320,9 @@ fn source_selector(
                     );
                 }
             });
-        ui.monospace(resolution.status_label());
+        ui.monospace(resolution.effective_label())
+            .on_hover_text(resolution.tooltip(kind))
+            .on_hover_cursor(egui::CursorIcon::Help);
     }
 }
 
@@ -450,7 +459,11 @@ fn plot_area(
                 plot_ui.line(line_from_series(series, request.options.range));
             }
         });
-    plot_response.response.context_menu(|ui| {
+    let response = plot_response
+        .response
+        .on_hover_cursor(egui::CursorIcon::Crosshair)
+        .on_hover_text("Chart area. Right-click for series actions.");
+    response.context_menu(|ui| {
         if ui.button("Clear Overlays").clicked() {
             if state.clear_overlays() {
                 *action = Some(ChartPageAction::Feedback(
@@ -481,6 +494,10 @@ fn plot_area(
         }
         if ui.button("Copy Series Label").clicked() {
             ui.copy_text(request.label.clone());
+            *action = Some(ChartPageAction::Feedback(format!(
+                "COPIED: {}",
+                request.label
+            )));
             ui.close();
         }
     });
@@ -503,46 +520,40 @@ fn plot_metadata(
 ) {
     ui.set_min_width(260.0);
     ui.label(egui::RichText::new("Selected").strong());
-    egui::Grid::new("charts_plot_request_grid")
-        .num_columns(2)
-        .striped(true)
-        .show(ui, |ui| {
-            ui.label("Subject");
-            ui.monospace(subject_label(snapshot, &request.subject));
-            ui.end_row();
-            ui.label("Kind");
-            ui.label(request.series_kind.as_str());
-            ui.end_row();
-            ui.label("Range");
-            ui.label(request.options.range.as_str());
-            ui.end_row();
-            ui.label("Compare");
-            ui.label(request.comparison_subjects.len().to_string());
-            ui.end_row();
-            ui.label("Overlays");
-            ui.label(
-                request
-                    .overlay_series_kinds
-                    .iter()
-                    .map(|kind| kind.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-                    .if_empty("-"),
-            );
-            ui.end_row();
-            ui.label("History");
-            ui.label(state.recent_plots.len().to_string());
-            ui.end_row();
-        });
+    let subject = subject_label(snapshot, &request.subject);
+    let overlays = request
+        .overlay_series_kinds
+        .iter()
+        .map(|kind| kind.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+        .if_empty("-");
+    let rows = vec![
+        KvRow::new("Subject", subject.clone())
+            .with_tooltip(format!("Active chart subject\n{subject}"))
+            .copyable(),
+        KvRow::new("Kind", request.series_kind.as_str()),
+        KvRow::new("Range", request.options.range.as_str()),
+        KvRow::new("Compare", request.comparison_subjects.len().to_string()),
+        KvRow::new("Overlays", overlays).with_tooltip("Overlay series on this chart"),
+        KvRow::new("History", state.recent_plots.len().to_string()),
+    ];
+    kv_grid(ui, "charts_plot_request_grid", &rows);
 
     if let Some(series) = find_series(&snapshot.time_series, &request.subject, request.series_kind)
     {
         ui.separator();
         ui.label(egui::RichText::new("Source").strong());
-        ui.monospace(format!("Points: {}", series.points.len()));
-        ui.monospace(format_source(&series.source));
-        ui.monospace(format!("Status: {}", series.status));
-        ui.monospace(format!("Unit: {}", series.unit));
+        let source_rows = vec![
+            KvRow::new("Points", series.points.len().to_string()),
+            KvRow::new("Source", series.source.clone())
+                .with_short_value(format_source(&series.source))
+                .with_tooltip("Series-level source; point-level provenance is in the table")
+                .copyable(),
+            KvRow::new("Status", series.status.clone()),
+            KvRow::new("Unit", series.unit.clone()),
+        ];
+        kv_grid(ui, "charts_series_source_grid", &source_rows);
     }
 }
 
@@ -711,6 +722,21 @@ fn has_mixed_units(series: &[&TimeSeries]) -> bool {
         return false;
     };
     series.iter().any(|series| series.unit != first.unit)
+}
+
+fn data_kind_for_series(kind: TimeSeriesKind) -> DataKind {
+    match kind {
+        TimeSeriesKind::Price | TimeSeriesKind::MarketValue => DataKind::Price,
+        TimeSeriesKind::Nav => DataKind::Nav,
+        TimeSeriesKind::Distribution => DataKind::Distributions,
+        TimeSeriesKind::FxRate => DataKind::Fx,
+        TimeSeriesKind::PortfolioValue
+        | TimeSeriesKind::PortfolioPnL
+        | TimeSeriesKind::ProjectedIncome
+        | TimeSeriesKind::CurvePoint
+        | TimeSeriesKind::Yield
+        | TimeSeriesKind::Custom => DataKind::Derived,
+    }
 }
 
 fn subject_choices(snapshot: &DashboardSnapshot) -> Vec<SubjectChoice> {

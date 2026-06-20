@@ -7,6 +7,7 @@ use crate::pages::{
 };
 use crate::table_state::{SortSpec, TableId, TableState};
 use crate::timeseries::TimeSeriesKind;
+use crate::ui::grid_helpers::{KvRow, kv_grid};
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
 use std::cmp::Ordering;
@@ -63,13 +64,24 @@ pub fn render(
             let visible_indices = visible_fund_indices(funds, state);
             state.table.selection.retain_visible(&visible_indices);
 
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    action = funds_table(ui, funds, &visible_indices, selected, state);
+            let content_width = ui.available_width();
+            if content_width >= 1180.0 {
+                ui.horizontal(|ui| {
+                    let detail_width = (content_width * 0.26).clamp(300.0, 440.0);
+                    let table_width = (content_width - detail_width - 18.0).max(680.0);
+                    ui.allocate_ui(egui::vec2(table_width, ui.available_height()), |ui| {
+                        action = funds_table(ui, funds, &visible_indices, selected, state);
+                    });
+                    ui.separator();
+                    ui.allocate_ui(egui::vec2(detail_width, ui.available_height()), |ui| {
+                        selected_fund_panel(ui, funds, selected)
+                    });
                 });
-                ui.separator();
-                ui.vertical(|ui| selected_fund_panel(ui, funds, selected));
-            });
+            } else {
+                action = funds_table(ui, funds, &visible_indices, selected, state);
+                ui.add_space(8.0);
+                selected_fund_panel(ui, funds, selected);
+            }
         });
     action
 }
@@ -116,12 +128,14 @@ pub fn handle_keyboard(
 }
 
 fn filters(ui: &mut egui::Ui, funds: &[Fund], state: &mut EtfsState) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label("Filter");
+        let search_width = (ui.available_width() * 0.28).clamp(220.0, 380.0);
         ui.add_sized(
-            [220.0, 20.0],
+            [search_width, 20.0],
             egui::TextEdit::singleline(&mut state.search).hint_text("ticker / name / isin"),
-        );
+        )
+        .on_hover_text("Filters visible funds by ticker, name, ISIN, provider, status, or source.");
         ui.label("Provider");
         egui::ComboBox::from_id_salt("etfs_provider_filter")
             .selected_text(filter_label(&state.provider))
@@ -157,11 +171,13 @@ fn funds_table(
     state: &mut EtfsState,
 ) -> Option<EtfsAction> {
     let mut action = None;
+    let table_height = (ui.available_height() - 24.0).clamp(280.0, 620.0);
     TableBuilder::new(ui)
         .id_salt("etfs_fund_table")
         .striped(true)
         .resizable(true)
-        .max_scroll_height(520.0)
+        .auto_shrink(false)
+        .max_scroll_height(table_height)
         .column(Column::initial(88.0).at_least(76.0))
         .column(Column::initial(300.0).at_least(220.0).clip(true))
         .column(Column::initial(110.0).at_least(88.0))
@@ -195,7 +211,15 @@ fn funds_table(
                     row.col(|ui| {
                         let is_selected = state.table.selection.is_selected(*index)
                             || selected.fund_id.as_deref() == Some(&fund.id);
-                        let response = ui.selectable_label(is_selected, listing_tickers(fund));
+                        let response = ui
+                            .selectable_label(is_selected, listing_tickers(fund))
+                            .on_hover_text(format!(
+                                "Double-click to open Fund Detail\n{}\nISIN: {}\nSource: {}",
+                                fund.name,
+                                fund.isin,
+                                format_source(&fund.source)
+                            ))
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
                         if response.clicked() {
                             select_fund(fund, selected, state, *index);
                         }
@@ -207,6 +231,14 @@ fn funds_table(
                             if ui.button("Open").clicked() {
                                 select_fund(fund, selected, state, *index);
                                 action = Some(EtfsAction::OpenDetail);
+                                ui.close();
+                            }
+                            if ui.button("Make Active").clicked() {
+                                select_fund(fund, selected, state, *index);
+                                action = Some(EtfsAction::Feedback(format!(
+                                    "ACTIVE: {}",
+                                    listing_tickers(fund)
+                                )));
                                 ui.close();
                             }
                             if ui.button("Plot Price").clicked() {
@@ -240,7 +272,7 @@ fn funds_table(
                                 action = Some(EtfsAction::Navigate(Page::Compare));
                                 ui.close();
                             }
-                            if ui.button("Show Source").clicked() {
+                            if ui.button("Source").clicked() {
                                 ui.copy_text(format_source(&fund.source));
                                 action = Some(EtfsAction::Feedback(format!(
                                     "CMD: source {} {}",
@@ -249,8 +281,27 @@ fn funds_table(
                                 )));
                                 ui.close();
                             }
-                            if ui.button("Copy Row Label").clicked() {
-                                ui.copy_text(format!("{} {}", listing_tickers(fund), fund.name));
+                            if ui.button("Copy Ticker").clicked() {
+                                let tickers = listing_tickers(fund);
+                                ui.copy_text(tickers.clone());
+                                action = Some(EtfsAction::Feedback(format!("COPIED: {tickers}")));
+                                ui.close();
+                            }
+                            if ui.button("Copy ISIN").clicked() {
+                                ui.copy_text(fund.isin.clone());
+                                action =
+                                    Some(EtfsAction::Feedback(format!("COPIED: {}", fund.isin)));
+                                ui.close();
+                            }
+                            if ui.button("Copy Fund Name").clicked() {
+                                ui.copy_text(fund.name.clone());
+                                action =
+                                    Some(EtfsAction::Feedback(format!("COPIED: {}", fund.name)));
+                                ui.close();
+                            }
+                            if ui.button("Copy Row").clicked() {
+                                ui.copy_text(fund_copy_text(fund));
+                                action = Some(EtfsAction::Feedback("COPIED: fund row".to_owned()));
                                 ui.close();
                             }
                         });
@@ -375,32 +426,21 @@ fn selected_fund_panel(ui: &mut egui::Ui, funds: &[Fund], selected: &SelectedIns
         return;
     };
 
-    egui::Grid::new("etfs_selected_fund_grid")
-        .num_columns(2)
-        .striped(true)
-        .show(ui, |ui| {
-            ui.label("Name");
-            ui.label(&fund.name);
-            ui.end_row();
-            ui.label("Provider");
-            ui.label(&fund.provider);
-            ui.end_row();
-            ui.label("ISIN");
-            ui.monospace(&fund.isin);
-            ui.end_row();
-            ui.label("Domicile");
-            ui.label(&fund.domicile);
-            ui.end_row();
-            ui.label("Policy");
-            ui.label(&fund.distribution_policy);
-            ui.end_row();
-            ui.label("Status");
-            ui.label(&fund.status);
-            ui.end_row();
-            ui.label("Source");
-            ui.monospace(format_source(&fund.source));
-            ui.end_row();
-        });
+    let rows = vec![
+        KvRow::new("Name", fund.name.clone())
+            .with_tooltip("Full fund name")
+            .copyable(),
+        KvRow::new("Provider", fund.provider.clone()),
+        KvRow::new("ISIN", fund.isin.clone()).copyable(),
+        KvRow::new("Domicile", fund.domicile.clone()),
+        KvRow::new("Policy", fund.distribution_policy.clone()),
+        KvRow::new("Status", fund.status.clone()),
+        KvRow::new("Source", fund.source.clone())
+            .with_short_value(format_source(&fund.source))
+            .with_tooltip("Reference-data source for this mock fund")
+            .copyable(),
+    ];
+    kv_grid(ui, "etfs_selected_fund_grid", &rows);
 }
 
 fn select_fund(
@@ -430,6 +470,18 @@ fn first_listing_ticker(fund: &Fund) -> &str {
         .first()
         .map(|listing| listing.ticker.as_str())
         .unwrap_or("-")
+}
+
+fn fund_copy_text(fund: &Fund) -> String {
+    [
+        listing_tickers(fund),
+        fund.isin.clone(),
+        fund.name.clone(),
+        fund.provider.clone(),
+        fund.status.clone(),
+        format_source(&fund.source),
+    ]
+    .join("\t")
 }
 
 fn plot_fund(fund: &Fund, kind: TimeSeriesKind) -> Option<PlotRequest> {

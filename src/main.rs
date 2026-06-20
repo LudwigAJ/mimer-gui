@@ -14,6 +14,7 @@ mod pages;
 mod source;
 mod table_state;
 mod timeseries;
+mod ui;
 mod ui_state;
 
 use eframe::egui;

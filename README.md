@@ -29,7 +29,7 @@ cargo test
 - Optional module rail, right inspector, context strip, and bottom status bar.
 - Left navigation: Portfolio, ETFs, Hierarchy, Fund Detail, Charts, Add Instrument, Dividends, Holdings, Exposure, Alerts, Documents, Jobs, Analytics, Curves, Compare, Spreads, Changes, Settings. Document Viewer is a drilldown page opened from rows, commands, or navigation history.
 - Central pages: table-first ETF/portfolio dashboard views with mock positions, funds, distributions, holdings, exposure, alerts, documents, jobs, and compute diagnostics.
-- Command box: supports examples like `VUSA`, `select JEPG`, `goto jobs`, `plot portfolio`, `plot VUSA`, `plot nav vs price VUSA`, `plot VUSA vs ISF`, `overlay ISF`, `clear overlays`, `spread VUSA JEPG`, `VUSA - JEPG`, `plot spread VUSA JEPG`, `compare VUSA ISF`, `open document`, `show overrides`, `clear override`, `clear overrides`, `diagnostics`, `back`, `forward`, `home`, `refresh`, `legend`, and `toggle inspector`.
+- Command box: supports examples like `VUSA`, `select JEPG`, `goto jobs`, `plot portfolio`, `plot active`, `plot selected`, `plot VUSA`, `plot nav vs price VUSA`, `plot VUSA vs ISF`, `overlay ISF`, `clear overlays`, `spread VUSA JEPG`, `VUSA - JEPG`, `plot spread VUSA JEPG`, `compare VUSA ISF`, `open active`, `copy active`, `copy selected`, `source`, `sources`, `zoom in`, `zoom out`, `zoom reset`, `open document`, `show overrides`, `clear override`, `clear overrides`, `diagnostics`, `back`, `forward`, `home`, `refresh`, `legend`, and `toggle inspector`.
 - Command history is session-local. Execute with Enter, then recall previous commands with Up/Down while the command field is focused.
 - Help and no-match feedback show compact suggestions, including right-click row menus, double-click opening, sorting, source selection/fallback, overlays, Back/Forward/Home, and document viewer behavior.
 
@@ -38,6 +38,8 @@ cargo test
 - `Ctrl/Cmd+K`: focus command/search.
 - `Esc`: clear command text or dismiss transient help/legend windows.
 - `F5` or `Ctrl/Cmd+R`: reload the local mock snapshot and update last-refresh feedback.
+- `Ctrl/Cmd+C`: copy the selected row/cell/subject payload, falling back to the active subject.
+- `Ctrl/Cmd++`, `Ctrl/Cmd+=`, `Ctrl/Cmd+-`, `Ctrl/Cmd+0`: zoom in, zoom out, and reset application zoom.
 - `Ctrl/Cmd+1`: Portfolio.
 - `Ctrl/Cmd+2`: ETFs/Instruments.
 - `Ctrl/Cmd+3`: Fund Detail.
@@ -49,7 +51,9 @@ cargo test
 
 ## Table And Inspector Model
 
-- Prefer `egui_extras::TableBuilder` for scan/sort/select data. Use label blocks only for true summaries, forms, and short status panels.
+- Prefer `egui_extras::TableBuilder` for scan/sort/select data. Use `egui::Grid` for compact key/value facts, settings forms, metadata, source/provenance summaries, and inspector facts.
+- Grid cells should reserve enough key/value width, truncate compact values only when needed, and expose full values through tooltips or copy actions. Shared helpers live under `src/ui/`.
+- Main pages use flexible available-width/available-height sizing where practical. Side detail panels yield width to central tables on smaller windows, and wide screens keep table plus inspector/detail panes visible.
 - Portfolio, ETFs, Holdings, Dividends, Documents, Jobs, Alerts, and chart data tables keep explicit selected/sort/filter state where relevant.
 - Most operational tables support click-to-sort headers with `↑`/`↓` markers and predictable text, numeric, or date-like ordering.
 - Portfolio, ETFs, Documents, Jobs, Holdings, Alerts, Dividends, and chart rows expose right-click/context-menu actions where they are useful.
@@ -59,10 +63,12 @@ cargo test
 - The context strip exposes Back, Forward, Home, and compact breadcrumbs such as `Main Portfolio > VUSA`.
 - `AnalysisSubject` is the lightweight subject model for things that can be opened, inspected, held, plotted, compared, or drilled into. It currently covers workspace portfolios, funds, fund listings, holdings, cash, and synthetic models without erasing their domain differences.
 - The Hierarchy page renders an investable tree with workspace portfolios, mock sub-portfolios, ETF listings, and look-through holdings.
-- The right inspector is context-sensitive: it shows selected instrument metadata and page-specific selected row details for positions, charts, distributions, holdings, documents, jobs, and alerts.
+- The right inspector is resizable and context-sensitive: it shows selected instrument metadata and page-specific selected row details for positions, charts, distributions, holdings, documents, jobs, and alerts.
 - Portfolio and instrument inspectors expose quick actions such as Open, Plot Price, Plot Value, Plot NAV vs Price, Plot Distributions, and Explain Value.
 - Manual override status is visible in Portfolio cells (`MANUAL`) and dependent values (`DERIVED`/`EST`); Analytics shows a compact override list with row-level clear actions.
 - Alert read/dismiss controls remain local mock UI state.
+- Important row values support context-menu copy actions. Portfolio, ETF/Fund, Document, Jobs, and Chart flows use `COPIED: ...` feedback when data is copied to the clipboard.
+- Clickable rows and editable cells use cursor affordances where they clarify behavior; editable portfolio cells expose edit/override tooltips.
 
 ## Charts And Plot Requests
 
@@ -75,19 +81,23 @@ cargo test
 - `compare VUSA ISF` opens Compare. `plot VUSA vs ISF` opens Charts with a comparison overlay. The Compare page also has `Plot Comparison`, which navigates to Charts with both series.
 - `spread VUSA JEPG`, `VUSA - JEPG`, and `plot spread VUSA JEPG` model 1-to-1 left-minus-right relationships. Spreads are currently mock/derived UI state, not real analytics.
 - Fund Detail uses the same time-series model for inline Price/NAV charts and chart-data tables.
+- Curves uses validated `YYYY-MM-DD` date text input. The current generated `egui_extras` docs for this dependency set do not expose `DatePickerButton`, so a native date picker is deferred until the dependency provides one or a lightweight date widget is introduced.
 
 ## Settings And View State
 
 - Theme and density changes apply immediately to the egui context and are persisted with existing shell preferences.
+- Application zoom applies through the egui context, is clamped to a workstation-friendly range, is available from the View menu, command box, Settings, and keyboard shortcuts, and is persisted with shell preferences.
 - API-like text fields and refresh/base-currency edits are pending until Apply; Revert restores active settings. Enter applies pending field edits when focused.
 - Default source policy is mock/local state with options such as Canonical, Issuer preferred, Market data preferred, Manual preferred, and specific-source persistence support.
 - `src/ui_state.rs` contains a lightweight future `WorkspaceView`/`AppModel` sketch so current global settings remain separable from future per-view state such as page, navigation, selection, active plot, and table namespace.
+- The UI distinguishes active subject from selected subject. Active subject drives page-level actions such as `plot active`; selected row/cell/subject drives `copy selected`, `plot selected`, and row-specific context actions.
 
 ## Status And Source Tags
 
 - Status/source tags remain compact and visible in tables, context, inspector, Settings, and the `legend` command.
 - Common tags include `FRESH`, `STALE`, `PENDING`, `FAILED`, `MOCK`, `SEED`, `EST`, `MANUAL`, `CONFLICT`, `AMBIG`, `MISSING`, `QUEUED`, `RUNNING`, `DONE`, and `SRC: ...`.
 - Source selection is explicit where mock data has more than one source. If a requested source is unavailable, the UI falls back to canonical/default source and shows the fallback status instead of hiding provenance.
+- Mock source availability is subject- and data-kind aware for price, NAV, holdings, distributions, facts, documents, FX, and derived values. Normal fallback is not treated as an error; missing source availability is the warning case.
 - Analytics includes a compact Diagnostics section for fresh/stale/missing/suspicious rows, manual overrides, estimated/derived values, failed jobs, ambiguous instruments, mock/seed rows, and source conflicts.
 
 ## Workstation UI Philosophy
@@ -110,6 +120,7 @@ The GUI should feel like a compact personal financial analysis terminal: dense, 
 - `src/mock_data.rs`: static mock data and mock instrument resolver.
 - `src/pages/`: immediate-mode page rendering only.
 - `src/source.rs`: source-selection, source-policy, and fallback-resolution helpers.
+- `src/ui/`: small UI helpers for key/value grids and validated date input.
 - `src/compute/`: non-UI compute stubs for portfolio totals, exposure aggregation, NAV, regressions, curves, and diffs.
 - `src/format.rs`: formatting helpers shared by pages and tests.
 - `src/ui_state.rs`: explicit layout/panel visibility state and future single-view/tab-state sketch.

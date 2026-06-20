@@ -1,5 +1,6 @@
 use crate::compute::curves as curve_compute;
 use crate::pages::{format_number, format_pct, format_source, header_cell, page_heading};
+use crate::ui::date::date_text_field;
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
 use egui_plot::{Line, Plot, PlotPoints};
@@ -84,11 +85,24 @@ pub fn render(ui: &mut egui::Ui, state: &mut CurvesState) {
 
             let curve =
                 curve_compute::mock_curve(state.currency.as_str(), state.curve_type.as_str());
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| curve_table(ui, &curve));
-                ui.separator();
-                ui.vertical(|ui| curve_plot(ui, state, &curve));
-            });
+            let content_width = ui.available_width();
+            if content_width >= 1080.0 {
+                ui.horizontal(|ui| {
+                    let table_width = (content_width * 0.44).clamp(520.0, 780.0);
+                    ui.allocate_ui(egui::vec2(table_width, ui.available_height()), |ui| {
+                        curve_table(ui, &curve)
+                    });
+                    ui.separator();
+                    ui.allocate_ui(
+                        egui::vec2(ui.available_width(), ui.available_height()),
+                        |ui| curve_plot(ui, state, &curve),
+                    );
+                });
+            } else {
+                curve_table(ui, &curve);
+                ui.add_space(8.0);
+                curve_plot(ui, state, &curve);
+            }
         });
 }
 
@@ -113,10 +127,7 @@ fn controls(ui: &mut egui::Ui, state: &mut CurvesState) {
             });
 
         ui.label("Date");
-        ui.add_sized(
-            [92.0, 20.0],
-            egui::TextEdit::singleline(&mut state.valuation_date),
-        );
+        date_text_field(ui, "curves_valuation_date", &mut state.valuation_date);
 
         ui.monospace("Source: mock close marks");
     });
@@ -124,11 +135,13 @@ fn controls(ui: &mut egui::Ui, state: &mut CurvesState) {
 
 fn curve_table(ui: &mut egui::Ui, curve: &[curve_compute::CurvePoint]) {
     ui.label(egui::RichText::new("Curve points").strong());
+    let table_height = (ui.available_height() - 24.0).clamp(220.0, 420.0);
     TableBuilder::new(ui)
         .id_salt("curves_points_table")
         .striped(true)
         .resizable(true)
-        .max_scroll_height(260.0)
+        .auto_shrink(false)
+        .max_scroll_height(table_height)
         .column(Column::initial(74.0).at_least(58.0))
         .column(Column::initial(70.0).at_least(56.0))
         .column(Column::initial(88.0).at_least(70.0))
@@ -180,7 +193,7 @@ fn curve_table(ui: &mut egui::Ui, curve: &[curve_compute::CurvePoint]) {
 }
 
 fn curve_plot(ui: &mut egui::Ui, state: &CurvesState, curve: &[curve_compute::CurvePoint]) {
-    ui.set_min_width(460.0);
+    ui.set_min_width(420.0);
     ui.label(egui::RichText::new("Curve shape").strong());
     let points: PlotPoints<'_> = curve
         .iter()
@@ -192,7 +205,8 @@ fn curve_plot(ui: &mut egui::Ui, state: &CurvesState, curve: &[curve_compute::Cu
     );
 
     Plot::new("curves_plot")
-        .height(240.0)
+        .width(ui.available_width())
+        .height((ui.available_height() - 26.0).clamp(260.0, 480.0))
         .allow_scroll(false)
         .show(ui, |plot_ui| {
             plot_ui.line(line);

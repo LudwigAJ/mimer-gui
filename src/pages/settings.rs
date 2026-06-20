@@ -5,6 +5,11 @@ use crate::source::SourcePolicy;
 use crate::ui_state::LayoutState;
 use eframe::egui;
 
+pub const ZOOM_MIN: f32 = 0.7;
+pub const ZOOM_MAX: f32 = 1.6;
+pub const ZOOM_STEP: f32 = 0.1;
+pub const ZOOM_DEFAULT: f32 = 1.0;
+
 #[derive(Clone, Debug)]
 pub struct SettingsState {
     pub api_config: ApiConfig,
@@ -16,6 +21,7 @@ pub struct SettingsState {
     pub density: DensityPreference,
     pub theme: ThemePreference,
     pub source_policy: SourcePolicy,
+    pub zoom_factor: f32,
 }
 
 impl Default for SettingsState {
@@ -31,6 +37,7 @@ impl Default for SettingsState {
             density: DensityPreference::Compact,
             theme: ThemePreference::System,
             source_policy: SourcePolicy::Canonical,
+            zoom_factor: ZOOM_DEFAULT,
         }
     }
 }
@@ -56,6 +63,35 @@ impl SettingsState {
             || self.base_currency != self.pending_base_currency
             || self.refresh_interval_minutes != self.pending_refresh_interval_minutes
     }
+
+    pub fn set_zoom_factor(&mut self, zoom_factor: f32) {
+        self.zoom_factor = clamp_zoom_factor(zoom_factor);
+    }
+
+    pub fn zoom_in(&mut self) {
+        self.set_zoom_factor(self.zoom_factor + ZOOM_STEP);
+    }
+
+    pub fn zoom_out(&mut self) {
+        self.set_zoom_factor(self.zoom_factor - ZOOM_STEP);
+    }
+
+    pub fn reset_zoom(&mut self) {
+        self.zoom_factor = ZOOM_DEFAULT;
+    }
+
+    pub fn zoom_percent(&self) -> u32 {
+        zoom_percent(self.zoom_factor)
+    }
+}
+
+pub fn clamp_zoom_factor(zoom_factor: f32) -> f32 {
+    let rounded = (zoom_factor * 100.0).round() / 100.0;
+    rounded.clamp(ZOOM_MIN, ZOOM_MAX)
+}
+
+pub fn zoom_percent(zoom_factor: f32) -> u32 {
+    (clamp_zoom_factor(zoom_factor) * 100.0).round() as u32
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,6 +152,7 @@ pub enum SettingsAction {
     ThemeChanged(ThemePreference),
     DensityChanged(DensityPreference),
     SourcePolicyChanged(SourcePolicy),
+    ZoomChanged(u32),
     PendingApplied,
     PendingReverted,
 }
@@ -135,8 +172,11 @@ pub fn render(
             ui.label("Mock/local settings. Theme, density, and source policy apply immediately; API-like fields are pending until Apply.");
             ui.add_space(6.0);
 
+            let target_width = (ui.available_width() * 0.72).clamp(620.0, 980.0);
+            ui.set_min_width(target_width);
             egui::Grid::new("settings_grid")
                 .num_columns(2)
+                .min_col_width(168.0)
                 .striped(true)
                 .show(ui, |ui| {
                     ui.label("Selected workspace");
@@ -154,11 +194,19 @@ pub fn render(
                     ui.end_row();
 
                     ui.label("Base currency");
-                    ui.text_edit_singleline(&mut state.pending_base_currency);
+                    ui.add_sized(
+                        [220.0, 20.0],
+                        egui::TextEdit::singleline(&mut state.pending_base_currency),
+                    )
+                    .on_hover_text("Pending workspace default. Apply saves the pending value.");
                     ui.end_row();
 
                     ui.label("API base URL");
-                    ui.text_edit_singleline(&mut state.pending_api_config.base_url);
+                    ui.add_sized(
+                        [360.0, 20.0],
+                        egui::TextEdit::singleline(&mut state.pending_api_config.base_url),
+                    )
+                    .on_hover_text("Mock-only placeholder; no backend call is made by this GUI.");
                     ui.end_row();
 
                     ui.label("Auth mode");
@@ -176,7 +224,13 @@ pub fn render(
                     ui.end_row();
 
                     ui.label("Workspace ID/header value");
-                    ui.text_edit_singleline(&mut state.pending_api_config.workspace_header_value);
+                    ui.add_sized(
+                        [280.0, 20.0],
+                        egui::TextEdit::singleline(
+                            &mut state.pending_api_config.workspace_header_value,
+                        ),
+                    )
+                    .on_hover_text("Mock API boundary setting. Apply saves it locally.");
                     ui.end_row();
 
                     ui.label("Refresh interval (minutes)");
@@ -223,12 +277,39 @@ pub fn render(
                                     policy.label(),
                                 );
                             }
-                        });
+                        })
+                        .response
+                        .on_hover_text(
+                            "Default source preference. Views fall back visibly when a selected source is unavailable.",
+                        );
                     if state.source_policy != previous_policy {
                         action = Some(SettingsAction::SourcePolicyChanged(
                             state.source_policy.clone(),
                         ));
                     }
+                    ui.end_row();
+
+                    ui.label("Application zoom");
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.small_button("-").on_hover_text("Zoom out (Ctrl/Cmd+-)").clicked() {
+                            state.zoom_out();
+                            action = Some(SettingsAction::ZoomChanged(state.zoom_percent()));
+                        }
+                        ui.monospace(format!("{}%", state.zoom_percent()))
+                            .on_hover_text("Global egui zoom factor; persisted with preferences.");
+                        if ui.small_button("+").on_hover_text("Zoom in (Ctrl/Cmd++)").clicked() {
+                            state.zoom_in();
+                            action = Some(SettingsAction::ZoomChanged(state.zoom_percent()));
+                        }
+                        if ui
+                            .small_button("100%")
+                            .on_hover_text("Reset zoom (Ctrl/Cmd+0)")
+                            .clicked()
+                        {
+                            state.reset_zoom();
+                            action = Some(SettingsAction::ZoomChanged(state.zoom_percent()));
+                        }
+                    });
                     ui.end_row();
 
                     ui.label("Show left navigation");
@@ -279,6 +360,7 @@ pub fn render(
             ui.label(egui::RichText::new("Data status legend").strong());
             egui::Grid::new("settings_status_legend")
                 .num_columns(2)
+                .min_col_width(120.0)
                 .striped(true)
                 .show(ui, |ui| {
                     for (tag, meaning) in [
@@ -339,5 +421,18 @@ mod tests {
 
         assert_eq!(state.pending_api_config.base_url, state.api_config.base_url);
         assert!(!state.has_pending_changes());
+    }
+
+    #[test]
+    fn zoom_factor_clamps_and_rounds() {
+        assert_eq!(zoom_percent(0.63), 70);
+        assert_eq!(zoom_percent(1.02), 102);
+        assert_eq!(zoom_percent(2.0), 160);
+
+        let mut state = SettingsState::default();
+        state.zoom_in();
+        assert_eq!(state.zoom_percent(), 110);
+        state.reset_zoom();
+        assert_eq!(state.zoom_percent(), 100);
     }
 }

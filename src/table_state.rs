@@ -118,6 +118,33 @@ impl TableSelection {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelectedCell {
+    pub table_id: TableId,
+    pub row_index: usize,
+    pub column: String,
+    pub display_value: String,
+    pub raw_value: String,
+}
+
+impl SelectedCell {
+    pub fn new(
+        table_id: TableId,
+        row_index: usize,
+        column: impl Into<String>,
+        display_value: impl Into<String>,
+        raw_value: impl Into<String>,
+    ) -> Self {
+        Self {
+            table_id,
+            row_index,
+            column: column.into(),
+            display_value: display_value.into(),
+            raw_value: raw_value.into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EditableCell {
     pub table_id: TableId,
     pub row_index: usize,
@@ -170,6 +197,7 @@ impl CellEditState {
 pub struct TableState {
     pub id: TableId,
     pub selection: TableSelection,
+    pub selected_cell: Option<SelectedCell>,
     pub sort: Option<SortSpec>,
     pub filter: String,
     pub edit: CellEditState,
@@ -180,6 +208,7 @@ impl TableState {
         Self {
             id,
             selection: TableSelection::default(),
+            selected_cell: None,
             sort: None,
             filter: String::new(),
             edit: CellEditState::default(),
@@ -192,10 +221,29 @@ impl TableState {
 
     pub fn select(&mut self, index: usize) {
         self.selection.select(index);
+        self.selected_cell = None;
     }
 
     pub fn clear_selection(&mut self) {
         self.selection.clear();
+        self.selected_cell = None;
+    }
+
+    pub fn select_cell(
+        &mut self,
+        row_index: usize,
+        column: impl Into<String>,
+        display_value: impl Into<String>,
+        raw_value: impl Into<String>,
+    ) {
+        self.selection.select(row_index);
+        self.selected_cell = Some(SelectedCell::new(
+            self.id,
+            row_index,
+            column,
+            display_value,
+            raw_value,
+        ));
     }
 
     pub fn toggle_sort(&mut self, column: &str) -> SortDirection {
@@ -271,5 +319,19 @@ mod tests {
         edit.cancel();
         assert!(!edit.is_editing());
         assert!(edit.draft.is_empty());
+    }
+
+    #[test]
+    fn tracks_selected_cell_payload() {
+        let mut table = TableState::new(TableId::PortfolioPositions);
+        table.select_cell(2, "price", "92.18", "92.18");
+
+        let cell = table.selected_cell.as_ref().expect("cell is selected");
+        assert_eq!(cell.row_index, 2);
+        assert_eq!(cell.column, "price");
+        assert_eq!(cell.raw_value, "92.18");
+
+        table.clear_selection();
+        assert!(table.selected_cell.is_none());
     }
 }

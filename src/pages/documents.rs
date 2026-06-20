@@ -59,13 +59,24 @@ pub fn render(
             filters(ui, state);
             ui.add_space(4.0);
 
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    action = documents_table(ui, documents, funds, selected, state);
+            let content_width = ui.available_width();
+            if content_width >= 1180.0 {
+                ui.horizontal(|ui| {
+                    let preview_width = (content_width * 0.28).clamp(320.0, 460.0);
+                    let table_width = (content_width - preview_width - 18.0).max(620.0);
+                    ui.allocate_ui(egui::vec2(table_width, ui.available_height()), |ui| {
+                        action = documents_table(ui, documents, funds, selected, state);
+                    });
+                    ui.separator();
+                    ui.allocate_ui(egui::vec2(preview_width, ui.available_height()), |ui| {
+                        document_diff_panel(ui, documents, state)
+                    });
                 });
-                ui.separator();
-                ui.vertical(|ui| document_diff_panel(ui, documents, state));
-            });
+            } else {
+                action = documents_table(ui, documents, funds, selected, state);
+                ui.add_space(8.0);
+                document_diff_panel(ui, documents, state);
+            }
         });
     action
 }
@@ -111,7 +122,7 @@ pub fn render_viewer(
                 }
                 if ui.button("Copy URL/path").clicked() {
                     ui.copy_text(uri.clone());
-                    action = Some(DocumentsAction::Feedback(format!("CMD: copied {uri}")));
+                    action = Some(DocumentsAction::Feedback(format!("COPIED: {uri}")));
                 }
                 if ui
                     .button("Open external")
@@ -241,13 +252,15 @@ pub fn handle_keyboard(
 }
 
 fn filters(ui: &mut egui::Ui, state: &mut DocumentsState) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label("Filter");
+        let filter_width = (ui.available_width() * 0.34).clamp(220.0, 380.0);
         ui.add_sized(
-            [250.0, 20.0],
+            [filter_width, 20.0],
             egui::TextEdit::singleline(&mut state.table.filter)
                 .hint_text("ticker / type / status / source"),
-        );
+        )
+        .on_hover_text("Filters document rows by visible metadata.");
         if ui.button("Clear").clicked() {
             state.table.filter.clear();
             state.table.clear_selection();
@@ -275,11 +288,13 @@ fn documents_table(
         .strong(),
     );
 
+    let table_height = (ui.available_height() - 28.0).clamp(260.0, 620.0);
     TableBuilder::new(ui)
         .id_salt("documents_table")
         .striped(true)
         .resizable(true)
-        .max_scroll_height(540.0)
+        .auto_shrink(false)
+        .max_scroll_height(table_height)
         .column(Column::initial(78.0).at_least(64.0))
         .column(Column::initial(126.0).at_least(100.0))
         .column(Column::initial(104.0).at_least(86.0))
@@ -306,7 +321,12 @@ fn documents_table(
                             || selected.fund_id.as_deref() == Some(document.fund_id.as_str());
                         let response = ui
                             .selectable_label(is_selected, &document.ticker)
-                            .on_hover_text(format!("fund_id: {}", document.fund_id));
+                            .on_hover_text(format!(
+                                "Double-click to open in-app viewer\nfund_id: {}\nURL/path: {}",
+                                document.fund_id,
+                                document_mock_uri(&document)
+                            ))
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
                         if response.clicked() {
                             state.table.select(index);
                             select_fund_or_listing(funds, &document, selected);
@@ -332,11 +352,33 @@ fn documents_table(
                                 action = Some(DocumentsAction::ShowChanges);
                                 ui.close();
                             }
+                            if ui.button("Copy Title").clicked() {
+                                let title =
+                                    format!("{} {}", document.ticker, document.document_type);
+                                ui.copy_text(title.clone());
+                                action =
+                                    Some(DocumentsAction::Feedback(format!("COPIED: {title}")));
+                                ui.close();
+                            }
                             if ui.button("Copy URL/path").clicked() {
                                 let uri = document_mock_uri(&document);
                                 ui.copy_text(uri.clone());
-                                action =
-                                    Some(DocumentsAction::Feedback(format!("CMD: copied {uri}")));
+                                action = Some(DocumentsAction::Feedback(format!("COPIED: {uri}")));
+                                ui.close();
+                            }
+                            if ui.button("Copy Hash").clicked() {
+                                ui.copy_text(document.content_hash_change.clone());
+                                action = Some(DocumentsAction::Feedback(format!(
+                                    "COPIED: {}",
+                                    document.content_hash_change
+                                )));
+                                ui.close();
+                            }
+                            if ui.button("Copy Row").clicked() {
+                                ui.copy_text(document_copy_text(&document));
+                                action = Some(DocumentsAction::Feedback(
+                                    "COPIED: document row".to_owned(),
+                                ));
                                 ui.close();
                             }
                         });
@@ -481,11 +523,23 @@ fn open_document_action(document: &DocumentSnapshot) -> DocumentsAction {
     }
 }
 
-fn document_mock_uri(document: &DocumentSnapshot) -> String {
+pub(crate) fn document_mock_uri(document: &DocumentSnapshot) -> String {
     format!(
         "mock://documents/{}/{}/{}",
         document.ticker, document.document_type, document.latest_date
     )
+}
+
+fn document_copy_text(document: &DocumentSnapshot) -> String {
+    [
+        document.ticker.clone(),
+        document.document_type.clone(),
+        document.latest_date.clone(),
+        document.status.clone(),
+        document_mock_uri(document),
+        document.content_hash_change.clone(),
+    ]
+    .join("\t")
 }
 
 fn document_metadata_rows(

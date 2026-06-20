@@ -2,7 +2,7 @@ use crate::domain::{AnalysisSubject, Fund, FundListing};
 use crate::pages::Page;
 use crate::timeseries::TimeSeriesKind;
 
-pub const COMMAND_SUGGESTIONS: &str = "Try: VUSA | plot VUSA | plot VUSA vs ISF | spread VUSA JEPG | plot spread VUSA JEPG | open document | diagnostics | back";
+pub const COMMAND_SUGGESTIONS: &str = "Try: VUSA | plot active | copy selected | zoom in | source | plot VUSA vs ISF | spread VUSA JEPG | open document | diagnostics | back";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommandAction {
@@ -41,9 +41,17 @@ pub enum CommandAction {
         series_kind: TimeSeriesKind,
         overlay_series_kinds: Vec<TimeSeriesKind>,
     },
+    PlotActive,
     PlotPortfolio {
         series_kind: TimeSeriesKind,
     },
+    OpenActive,
+    CopyActive,
+    CopySelected,
+    ShowSources,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
     RunJob(String),
     AddInstrument(String),
     Back,
@@ -89,6 +97,9 @@ pub enum CommandOutcome {
     },
     Diff(String),
     Plot(String),
+    Copied(String),
+    Source(String),
+    Zoom(u32),
     RunJob(String),
     Refreshed,
     Toggled(&'static str, bool),
@@ -116,6 +127,9 @@ impl CommandOutcome {
             }
             Self::Diff(topic) => format!("CMD: diff {topic}"),
             Self::Plot(label) => format!("CMD: plot {label}"),
+            Self::Copied(label) => format!("COPIED: {label}"),
+            Self::Source(label) => format!("SOURCE: {label}"),
+            Self::Zoom(percent) => format!("VIEW: zoom {percent}%"),
             Self::RunJob(job_name) => format!("CMD: mock run {job_name}"),
             Self::Refreshed => "CMD: queued mock refresh".to_owned(),
             Self::Toggled(label, enabled) => {
@@ -216,7 +230,17 @@ pub fn match_command(input: &str, funds: &[Fund]) -> CommandAction {
         "toggle context" | "toggle context strip" => return CommandAction::ToggleContext,
         "toggle status" | "toggle status bar" => return CommandAction::ToggleStatus,
         "open selected" | "details" | "detail" => return CommandAction::OpenSelected,
+        "open active" => return CommandAction::OpenActive,
         "open document" | "open selected document" => return CommandAction::OpenDocument,
+        "copy active" => return CommandAction::CopyActive,
+        "copy selected" | "copy" => return CommandAction::CopySelected,
+        "source" | "sources" | "show sources" => return CommandAction::ShowSources,
+        "zoom in" => return CommandAction::ZoomIn,
+        "zoom out" => return CommandAction::ZoomOut,
+        "zoom reset" | "reset zoom" | "zoom 100" | "zoom 100%" => {
+            return CommandAction::ZoomReset;
+        }
+        "plot active" | "chart active" => return CommandAction::PlotActive,
         "plot selected" | "chart selected" => {
             return CommandAction::PlotSelected {
                 series_kind: TimeSeriesKind::Price,
@@ -652,10 +676,21 @@ mod tests {
             match_command("open selected", &[]),
             CommandAction::OpenSelected
         );
+        assert_eq!(match_command("open active", &[]), CommandAction::OpenActive);
         assert_eq!(
             match_command("open document", &[]),
             CommandAction::OpenDocument
         );
+        assert_eq!(
+            match_command("copy selected", &[]),
+            CommandAction::CopySelected
+        );
+        assert_eq!(match_command("copy active", &[]), CommandAction::CopyActive);
+        assert_eq!(match_command("source", &[]), CommandAction::ShowSources);
+        assert_eq!(match_command("zoom in", &[]), CommandAction::ZoomIn);
+        assert_eq!(match_command("zoom out", &[]), CommandAction::ZoomOut);
+        assert_eq!(match_command("zoom reset", &[]), CommandAction::ZoomReset);
+        assert_eq!(match_command("plot active", &[]), CommandAction::PlotActive);
     }
 
     #[test]
