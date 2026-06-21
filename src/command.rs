@@ -145,7 +145,7 @@ impl CommandOutcome {
                 format!("CMD: {label} {}", if *enabled { "shown" } else { "hidden" })
             }
             Self::Cleared => "CMD: cleared".to_owned(),
-            Self::Help => format!("CMD: help | {COMMAND_SUGGESTIONS}"),
+            Self::Help => "CMD: opened command help".to_owned(),
             Self::Legend => "CMD: opened data status legend".to_owned(),
             Self::NoMatch(input) => format!("CMD: no match for \"{input}\""),
             Self::Error(message) => format!("CMD: error {message}"),

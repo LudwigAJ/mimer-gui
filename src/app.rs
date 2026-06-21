@@ -199,7 +199,7 @@ impl MimerApp {
             navigation,
             refresh_count: 0,
             command_input: String::new(),
-            command_feedback: COMMAND_SUGGESTIONS.to_owned(),
+            command_feedback: String::new(),
             command_history: CommandHistory::default(),
             focus_command_next_frame: false,
             show_command_help: false,
@@ -1300,28 +1300,10 @@ impl MimerApp {
             ui.separator();
             ui.monospace(format!("Zoom: {}%", self.settings.zoom_percent()))
                 .on_hover_text("View zoom. Use View menu or Ctrl/Cmd + +, -, 0.");
-            ui.separator();
-            let storage_summary = self.storage_summary();
-            let storage_label = storage_summary
-                .as_ref()
-                .map(|summary| format!("Storage: schema {}", summary.schema_version))
-                .unwrap_or_else(|| "Storage: unavailable".to_owned());
-            let storage_tooltip = storage_summary
-                .as_ref()
-                .map(|summary| {
-                    format!(
-                        "{}\nVersion: {}\nConfig: {}\nCache: {}",
-                        self.storage_status,
-                        summary.version_dir,
-                        summary.config_dir,
-                        summary.cache_status
-                    )
-                })
-                .unwrap_or_else(|| self.storage_status.clone());
-            ui.monospace(storage_label)
-                .on_hover_text(storage_tooltip)
-                .on_hover_cursor(egui::CursorIcon::Help);
-            if !command_has_focus && !self.command_feedback.is_empty() {
+            if !command_has_focus
+                && !self.command_feedback.is_empty()
+                && self.command_feedback != COMMAND_SUGGESTIONS
+            {
                 ui.separator();
                 ui.label(egui::RichText::new(&self.command_feedback).weak());
             }
