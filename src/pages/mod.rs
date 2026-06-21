@@ -115,7 +115,11 @@ pub fn sortable_header_cell(ui: &mut egui::Ui, table: &mut TableState, column: &
         .map(|direction| format!("{text} {}", direction.marker()))
         .unwrap_or_else(|| text.to_owned());
 
-    if ui.small_button(label).clicked() {
+    if ui
+        .small_button(label)
+        .on_hover_text("Sort cycles ascending, descending, then default.")
+        .clicked()
+    {
         table.toggle_sort(column);
     }
 }

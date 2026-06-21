@@ -45,6 +45,9 @@ use std::time::{Duration, Instant};
 
 const PREFERENCES_KEY: &str = "mimer.preferences.v1";
 const PREFERENCE_WRITE_DEBOUNCE: Duration = Duration::from_millis(900);
+const COMMAND_INPUT_ID: &str = "mimer_command_input";
+const COMMAND_GO_WIDTH: f32 = 42.0;
+const COMMAND_SEARCH_WIDTH: f32 = 64.0;
 
 #[derive(Clone, Debug)]
 enum AppAction {
@@ -1116,7 +1119,7 @@ impl MimerApp {
 
     fn top_toolbar(&mut self, ui: &mut egui::Ui) {
         let mut run_command = false;
-        let mut refresh_clicked = false;
+        let mut search_clicked = false;
         let mut nav_action = None;
 
         ui.horizontal(|ui| {
@@ -1137,13 +1140,21 @@ impl MimerApp {
             if ui.button("Home").on_hover_text("Workspace home").clicked() {
                 nav_action = Some(CommandAction::Home);
             }
-            ui.separator();
             ui.label("Command");
-            let command_width = (ui.available_width() - 176.0).clamp(360.0, 980.0);
+            let command_hint = if command_input_has_focus(ui.ctx()) || self.focus_command_next_frame
+            {
+                "Enter run | Up/Down history | / VUSA search"
+            } else {
+                "ticker / page / command / search"
+            };
+            let trailing_width =
+                COMMAND_GO_WIDTH + COMMAND_SEARCH_WIDTH + ui.spacing().item_spacing.x;
+            let command_width = (ui.available_width() - trailing_width).max(120.0);
             let command_response = ui.add_sized(
                 [command_width, metrics::ROW_HEIGHT_COMPACT],
                 egui::TextEdit::singleline(&mut self.command_input)
-                    .hint_text("ticker / page / command / search"),
+                    .id(egui::Id::new(COMMAND_INPUT_ID))
+                    .hint_text(command_hint),
             );
             if self.focus_command_next_frame {
                 command_response.request_focus();
@@ -1169,18 +1180,25 @@ impl MimerApp {
             {
                 run_command = true;
             }
-            if ui.button("Go").clicked() {
+            if ui
+                .add_sized(
+                    [COMMAND_GO_WIDTH, metrics::ROW_HEIGHT_COMPACT],
+                    egui::Button::new("Go"),
+                )
+                .on_hover_text("Run command")
+                .clicked()
+            {
                 run_command = true;
             }
             if ui
-                .button("Refresh")
-                .on_hover_text("Refresh mock data")
+                .add_sized(
+                    [COMMAND_SEARCH_WIDTH, metrics::ROW_HEIGHT_COMPACT],
+                    egui::Button::new("Search"),
+                )
+                .on_hover_text("Open Search with the command text as query")
                 .clicked()
             {
-                refresh_clicked = true;
-            }
-            if command_response.has_focus() {
-                ui.label(egui::RichText::new("Enter | Up/Down | / VUSA | Ctrl/Cmd+F").weak());
+                search_clicked = true;
             }
         });
 
@@ -1191,8 +1209,10 @@ impl MimerApp {
         if run_command {
             self.execute_command();
         }
-        if refresh_clicked {
-            self.refresh_data();
+        if search_clicked {
+            let query = self.command_input.trim().to_owned();
+            let outcome = self.apply_command_action(CommandAction::Search(query));
+            self.command_feedback = outcome.feedback();
         }
     }
 
@@ -1242,7 +1262,7 @@ impl MimerApp {
         let last_refresh = self
             .snapshot
             .as_loaded()
-            .map(|snapshot| snapshot.last_refresh_at.as_str())
+            .map(|snapshot| compact_last_refresh_label(snapshot.last_refresh_at.as_str()))
             .unwrap_or("-");
         let (workspace, mode, data_status, base_currency) = self
             .snapshot
@@ -1256,9 +1276,7 @@ impl MimerApp {
                 )
             })
             .unwrap_or(("-", "MOCK", "-", "-"));
-        let source_summary = self
-            .active_source_summary()
-            .unwrap_or_else(|| self.settings.source_policy.label());
+        let command_has_focus = command_input_has_focus(ui.ctx());
 
         ui.horizontal(|ui| {
             ui.monospace(format!("WS: {workspace}"));
@@ -1269,7 +1287,7 @@ impl MimerApp {
             ui.separator();
             ui.monospace(format!(
                 "API: {}",
-                ApiConnectionStatus::DisconnectedMock.as_str()
+                ApiConnectionStatus::Disconnected.as_str()
             ));
             ui.separator();
             ui.monospace(format!("Base: {base_currency}"));
@@ -1279,10 +1297,6 @@ impl MimerApp {
             ui.monospace(format!("{running_jobs} jobs running"));
             ui.separator();
             ui.monospace(self.settings.source_policy.label());
-            ui.separator();
-            ui.monospace(source_summary)
-                .on_hover_text("Active view source availability and fallback state")
-                .on_hover_cursor(egui::CursorIcon::Help);
             ui.separator();
             ui.monospace(format!("Zoom: {}%", self.settings.zoom_percent()))
                 .on_hover_text("View zoom. Use View menu or Ctrl/Cmd + +, -, 0.");
@@ -1307,15 +1321,10 @@ impl MimerApp {
             ui.monospace(storage_label)
                 .on_hover_text(storage_tooltip)
                 .on_hover_cursor(egui::CursorIcon::Help);
-            ui.separator();
-            let history_label = if self.command_history.is_empty() {
-                "cmd hist 0".to_owned()
-            } else {
-                format!("cmd hist {}", self.command_history.len())
-            };
-            ui.monospace(history_label);
-            ui.separator();
-            ui.label(egui::RichText::new(&self.command_feedback).weak());
+            if !command_has_focus && !self.command_feedback.is_empty() {
+                ui.separator();
+                ui.label(egui::RichText::new(&self.command_feedback).weak());
+            }
         });
     }
 
@@ -3497,6 +3506,19 @@ fn decode_bool(value: &str) -> Option<bool> {
         "0" | "false" | "no" => Some(false),
         _ => None,
     }
+}
+
+fn command_input_has_focus(ctx: &egui::Context) -> bool {
+    ctx.memory(|memory| memory.has_focus(egui::Id::new(COMMAND_INPUT_ID)))
+}
+
+fn compact_last_refresh_label(value: &str) -> &str {
+    let value = value.trim();
+    value
+        .strip_suffix(" mock")
+        .or_else(|| value.strip_suffix(" MOCK"))
+        .or_else(|| value.strip_suffix(" Mock"))
+        .unwrap_or(value)
 }
 
 impl eframe::App for MimerApp {

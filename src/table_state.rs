@@ -21,13 +21,6 @@ pub enum SortDirection {
 }
 
 impl SortDirection {
-    pub fn toggled(self) -> Self {
-        match self {
-            Self::Asc => Self::Desc,
-            Self::Desc => Self::Asc,
-        }
-    }
-
     pub fn apply(self, ordering: Ordering) -> Ordering {
         match self {
             Self::Asc => ordering,
@@ -37,8 +30,8 @@ impl SortDirection {
 
     pub fn marker(self) -> &'static str {
         match self {
-            Self::Asc => "↑",
-            Self::Desc => "↓",
+            Self::Asc => "^",
+            Self::Desc => "v",
         }
     }
 }
@@ -247,15 +240,19 @@ impl TableState {
         ));
     }
 
-    pub fn toggle_sort(&mut self, column: &str) -> SortDirection {
-        let direction = self
+    pub fn toggle_sort(&mut self, column: &str) -> Option<SortDirection> {
+        let direction = match self
             .sort
             .as_ref()
             .filter(|sort| sort.is_column(column))
-            .map(|sort| sort.direction.toggled())
-            .unwrap_or(SortDirection::Asc);
+            .map(|sort| sort.direction)
+        {
+            Some(SortDirection::Asc) => Some(SortDirection::Desc),
+            Some(SortDirection::Desc) => None,
+            None => Some(SortDirection::Asc),
+        };
 
-        self.sort = Some(SortSpec::new(column, direction));
+        self.sort = direction.map(|direction| SortSpec::new(column, direction));
         direction
     }
 
@@ -297,9 +294,11 @@ mod tests {
     fn toggles_sort_for_same_column_and_resets_for_new_column() {
         let mut table = TableState::new(TableId::PortfolioPositions);
 
-        assert_eq!(table.toggle_sort("ticker"), SortDirection::Asc);
-        assert_eq!(table.toggle_sort("ticker"), SortDirection::Desc);
-        assert_eq!(table.toggle_sort("market_value"), SortDirection::Asc);
+        assert_eq!(table.toggle_sort("ticker"), Some(SortDirection::Asc));
+        assert_eq!(table.toggle_sort("ticker"), Some(SortDirection::Desc));
+        assert_eq!(table.toggle_sort("ticker"), None);
+        assert_eq!(table.sort_direction("ticker"), None);
+        assert_eq!(table.toggle_sort("market_value"), Some(SortDirection::Asc));
         assert_eq!(table.sort_direction("ticker"), None);
         assert_eq!(
             table.sort_direction("market_value"),
